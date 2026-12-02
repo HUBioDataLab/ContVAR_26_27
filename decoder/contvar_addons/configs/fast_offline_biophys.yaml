@@ -1,0 +1,98 @@
+# ==============================================================================
+# ContVAR Modular Addons — Preset 2: fast_offline_biophys.yaml
+# ==============================================================================
+# Hiçbir harici cache dosyası gerektirmeyen hızlı kurulum:
+#   - Yalnızca diziden anında hesaplanan 15 Biyofiziksel özellik (Aux-FiLM)
+#   - Fiziksel Simetri Kayıpları (Reverse-Consistency + Identity-Neutral)
+#   - Val-Only Temperature Scaling + Gelişmiş Teşhis Metrikleri
+# ==============================================================================
+
+preset_name: fast_offline_biophys
+
+modules:
+  aux_fusion: film
+  aux_dropout: 0.10
+  go_dag_gnn: off
+  go_dag_layers: 2
+  go_dag_dropout: 0.10
+  pubmedbert_gate: off
+  window_addon: off
+  head_addon: off
+
+losses:
+  type: ce
+  class_weights: on
+  class_weight_power: 0.5
+  label_smoothing: 0.05
+  focal_gamma: 1.5
+  logit_adj_tau: 0.5
+  reverse_consistency: on
+  lambda_reverse: 0.25
+  identity_neutral: on
+  lambda_identity: 0.15
+  mixup: off
+  mixup_alpha: 0.2
+  ema: off
+  ema_decay: 0.992
+
+evaluation:
+  temperature_scaling: on
+  diagnostics: on
+  save_logits: on
+
+aux_features:
+  biophysical:
+    enabled: on
+    grantham_dist: on
+    blosum62: on
+    delta_charge: on
+    abs_delta_charge: on
+    delta_hydro: on
+    abs_delta_hydro: on
+    delta_volume: on
+    abs_delta_volume: on
+    delta_polarity: on
+    is_pro_gly_change: on
+    is_aromatic_change: on
+    is_cys_change: on
+    rel_position: on
+    is_alanine: on
+    log_n_mutations: on
+  esm2_evolutionary:
+    enabled: off
+    esm2_llr_mean: off
+    esm2_llr_min: off
+    esm2_wt_entropy: off
+  alphafold_3d:
+    enabled: off
+    af_plddt: off
+    af_plddt_win7: off
+    af_rsa_proxy_10A: off
+    af_cn_14A: off
+    cn_8A_core: off
+    has_af_struct: off
+  proteinmpnn_ddg:
+    enabled: off
+    mpnn_ddg_mean: off
+    mpnn_ddg_min: off
+    mpnn_entropy: off
+  uniprot_3d_domain_go:
+    enabled: off
+    in_act_site: off
+    in_binding_site: off
+    in_site: off
+    in_domain: off
+    in_region: off
+    in_disulfide: off
+    in_ptm: off
+    prox1d_func_site: off
+    prox3d_func_site: off
+    prox3d_ptm: off
+    domain_go_sim: off
+    domain_go_rel: off
+  detango:
+    enabled: off
+    detango_func_resid: off
+    detango_abs_resid: off
+    func_esm_sbi: off
+    func_esm_destab: off

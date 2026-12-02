@@ -1,0 +1,97 @@
+# ==============================================================================
+# ContVAR Modular Addons — Preset 4: full_opt123.yaml  (TAM 43-AUX + OPT1+2+3)
+# ==============================================================================
+# Tüm 6 yardımcı özellik grubu (43 özellik, DETANGO dahil) + MF GO-DAG GNN
+# + Zero-Gated PubMedBERT GO tanım vektörü + X6 Center+Context pencere eklentisi
+# + Fiziksel Simetri Kayıpları + Val-Only Temperature Scaling + Tam Teşhisler.
+# ==============================================================================
+
+preset_name: full_opt123
+
+modules:
+  aux_fusion: film
+  aux_dropout: 0.10
+  go_dag_gnn: on
+  go_dag_layers: 2
+  go_dag_dropout: 0.10
+  pubmedbert_gate: on
+  window_addon: x6_center_ctx
+  head_addon: off
+
+losses:
+  type: ce
+  class_weights: on
+  class_weight_power: 0.5
+  label_smoothing: 0.05
+  focal_gamma: 1.5
+  logit_adj_tau: 0.5
+  reverse_consistency: on
+  lambda_reverse: 0.25
+  identity_neutral: on
+  lambda_identity: 0.15
+  mixup: off
+  mixup_alpha: 0.2
+  ema: on
+  ema_decay: 0.992
+
+evaluation:
+  temperature_scaling: on
+  diagnostics: on
+  save_logits: on
+
+aux_features:
+  biophysical:
+    enabled: on
+    grantham_dist: on
+    blosum62: on
+    delta_charge: on
+    abs_delta_charge: on
+    delta_hydro: on
+    abs_delta_hydro: on
+    delta_volume: on
+    abs_delta_volume: on
+    delta_polarity: on
+    is_pro_gly_change: on
+    is_aromatic_change: on
+    is_cys_change: on
+    rel_position: on
+    is_alanine: on
+    log_n_mutations: on
+  esm2_evolutionary:
+    enabled: on
+    esm2_llr_mean: on
+    esm2_llr_min: on
+    esm2_wt_entropy: on
+  alphafold_3d:
+    enabled: on
+    af_plddt: on
+    af_plddt_win7: on
+    af_rsa_proxy_10A: on
+    af_cn_14A: on
+    cn_8A_core: on
+    has_af_struct: on
+  proteinmpnn_ddg:
+    enabled: on
+    mpnn_ddg_mean: on
+    mpnn_ddg_min: on
+    mpnn_entropy: on
+  uniprot_3d_domain_go:
+    enabled: on
+    in_act_site: on
+    in_binding_site: on
+    in_site: on
+    in_domain: on
+    in_region: on
+    in_disulfide: on
+    in_ptm: on
+    prox1d_func_site: on
+    prox3d_func_site: on
+    prox3d_ptm: on
+    domain_go_sim: on
+    domain_go_rel: on
+  detango:
+    enabled: on
+    detango_func_resid: on
+    detango_abs_resid: on
+    func_esm_sbi: on
+    func_esm_destab: on
