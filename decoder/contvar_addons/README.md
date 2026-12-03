@@ -31,6 +31,7 @@ Ekipçe tüm decoder deneylerinde **kod kopyalamadan**, tek bir standart **YAML 
 | `calibration.py` & `diagnostics.py` | Val-only Temperature Scaling ($T>0$), `ECE`, `Brier`, `NLL`, `Conf Gap`, `Common/Rare/Unseen GO`, `Multi-GO Kör Oranı` |
 | `fusion.py` | Eğitilmiş run klasörlerini val-only kalibreli `1/N Late Fusion` + `HistGBDT` (`75/25` veya `val_tuned`) hibrit ile birleştiren CLI |
 | `build_assets.py` | `assets/*.npz` dosyalarını ham cache'lerden yeniden üretme script'i |
+| `feature_builders/` | Tüm 43 auxiliary özelliğin, MF GO-DAG'ın ve PubMedBERT GO vektörlerinin ham veriden nasıl üretildiğini gösteren kaynak script'ler (`prepare_*.py`) ve kapsama/sınır belgesi |
 | `tests/test_addons.py` | Tüm eklentiler, dinamik `on`/`off`, sızıntısızlık ve `contvar_mf` entegrasyonu için `pytest` paketi |
 
 ---
