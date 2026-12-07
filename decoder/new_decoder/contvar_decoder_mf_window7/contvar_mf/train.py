@@ -51,17 +51,15 @@ def metrics(labels, prediction, scores, head):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, return_logits=False):
+def evaluate(model, loader, device):
     model.eval()
-    collected = {k: [] for k in ("label", "prediction", "scores", "logits", "row", "loss")}
-    kit = getattr(model, "addon_kit", None)
-    eff_head = "multiclass" if (kit is not None and kit.head_addon is not None) else model.head_kind
+    collected = {k: [] for k in ("label", "prediction", "scores", "row", "loss")}
     for batch in loader:
         output = model(**model_inputs(batch, device))
         labels = batch["label"].to(device)
-        loss = classification_loss(output, labels, eff_head, reduction="none")
+        loss = classification_loss(output, labels, model.head_kind, reduction="none")
         for name, value in dict(label=labels, prediction=output["prediction"], scores=output["scores"],
-                                logits=output["logits"], row=batch["row"], loss=loss).items():
+                                row=batch["row"], loss=loss).items():
             array = value.detach().cpu().numpy()
             if not np.isfinite(array).all():
                 raise FloatingPointError(f"Nonfinite evaluation {name}")
@@ -69,7 +67,7 @@ def evaluate(model, loader, device, return_logits=False):
     c = {k: np.concatenate(v) for k, v in collected.items()}
 
     def summarize(mask):
-        out = metrics(c["label"][mask], c["prediction"][mask], c["scores"][mask], eff_head)
+        out = metrics(c["label"][mask], c["prediction"][mask], c["scores"][mask], model.head_kind)
         out["classification_loss"] = float(c["loss"][mask].mean())
         return out
 
@@ -91,8 +89,6 @@ def evaluate(model, loader, device, return_logits=False):
         frame[f"score_{label.lower()}"] = c["scores"][:, i]
     frame["prediction"] = [LABELS[i] for i in c["prediction"]]
     frame["classification_loss"] = c["loss"]
-    if return_logits:
-        return result, frame, c["logits"]
     return result, frame
 
 
@@ -102,25 +98,17 @@ def atomic_torch_save(value, path):
     temporary.replace(path)
 
 
-def fit(condition, datasets, device, destination, settings, provenance, resume=False,
-        addon_config=None, aux_store_state=None):
+def fit(condition, datasets, device, destination, settings, provenance, resume=False):
     seed = settings["seed"]
     destination.mkdir(parents=True, exist_ok=True)
-    addons_active = addon_config is not None and addon_config.any_enabled()
     config_path = destination / "config.json"
     config = dict(seed=seed, condition=condition, settings=settings, provenance=provenance,
                   labels=list(LABELS), encoder_frozen=True, anc2vec_frozen=True,
-                  reverse_penalty=bool(addons_active and addon_config.losses["reverse_consistency"]),
-                  classification_only=not (addons_active and addon_config.uses_loss_addons()),
-                  class_balancing=bool(addons_active and addon_config.losses["class_weights"]),
+                  reverse_penalty=False, classification_only=True, class_balancing=False,
                   training_rows=len(datasets["train"]), validation_rows=len(datasets["val"]),
                   training_class_counts=np.bincount(datasets["train"].labels, minlength=3).tolist(),
                   checkpoint_selection="validation macro-F1 only; earliest epoch on ties",
                   parallel_decision="threshold .5; strongest positive head; neither -> NEUTRAL")
-    if addons_active:
-        config["addons_config"] = addon_config.to_dict()
-        config["addons_fingerprint"] = addon_config.fingerprint()
-        addon_config.save_resolved(destination / "resolved_addons_config.yaml")
     if config_path.exists():
         previous = json.loads(config_path.read_text(encoding="utf-8"))
         if previous != config:
@@ -138,24 +126,6 @@ def fit(condition, datasets, device, destination, settings, provenance, resume=F
         width=settings["width"], heads=settings["attention_heads"], head=condition["head"],
         pair_mode=condition["pair_mode"], window_mode=condition["window_mode"],
         dropout=settings["dropout"]).to(device)
-    addons_mod = None
-    class_weights = class_priors = signed_aux_mask = ema = None
-    if addons_active:
-        from ._addons_bridge import contvar_addons as addons_mod
-        if addon_config.uses_model_addons():
-            model.addon_kit = addons_mod.AddonKit(
-                addon_config,
-                hidden_dim=settings["width"],
-                go_dim=datasets["train"].store.go.dimension,
-                input_dim=1280,
-                anc2vec_lookup=addons_mod.extract_anc2vec_lookup(datasets["train"].store.go),
-            ).to(device)
-        class_weights, class_priors = addons_mod.compute_class_weights(
-            datasets["train"].labels, power=addon_config.losses["class_weight_power"]
-        )
-        signed_aux_mask = addons_mod.build_signed_aux_mask(addon_config.active_aux_features(), device)
-        if addon_config.losses["ema"]:
-            ema = addons_mod.ModelEMA(model, decay=addon_config.losses["ema_decay"])
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"], weight_decay=settings["weight_decay"])
     generator = torch.Generator().manual_seed(seed)
     loaders = {s: DataLoader(ds, batch_size=settings["batch_size"], shuffle=s == "train", num_workers=0,
@@ -182,19 +152,9 @@ def fit(condition, datasets, device, destination, settings, provenance, resume=F
         loss_sum = 0.
         for batch in loaders["train"]:
             optimizer.zero_grad(set_to_none=True)
-            inputs = model_inputs(batch, device)
+            output = model(**model_inputs(batch, device))
             labels = batch["label"].to(device)
-            if addons_active and addon_config.uses_loss_addons():
-                eff_head = "multiclass" if (getattr(model, "addon_kit", None) is not None and model.addon_kit.head_addon is not None) else model.head_kind
-                loss, _ = addons_mod.compute_total_loss(
-                    model, inputs, labels, addon_config,
-                    head_kind=eff_head, class_weights=class_weights,
-                    class_priors=class_priors, signed_aux_mask=signed_aux_mask,
-                )
-            else:
-                output = model(**inputs)
-                eff_head = "multiclass" if (getattr(model, "addon_kit", None) is not None and model.addon_kit.head_addon is not None) else model.head_kind
-                loss = classification_loss(output, labels, eff_head)
+            loss = classification_loss(output, labels, model.head_kind)
             if not torch.isfinite(loss):
                 raise FloatingPointError("Nonfinite training loss")
             loss.backward()
@@ -202,30 +162,16 @@ def fit(condition, datasets, device, destination, settings, provenance, resume=F
             if not torch.isfinite(norm):
                 raise FloatingPointError("Nonfinite gradient norm")
             optimizer.step()
-            if ema is not None:
-                ema.update(model)
             loss_sum += float(loss.detach()) * len(labels)
-        if ema is not None:
-            with ema.apply_to(model):
-                validation, _ = evaluate(model, loaders["val"], device)
-                state_to_save = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        else:
-            validation, _ = evaluate(model, loaders["val"], device)
-            state_to_save = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        validation, _ = evaluate(model, loaders["val"], device)
         history.append(dict(epoch=epoch, train_loss=loss_sum / len(datasets["train"]), validation=validation))
         write_json(destination / "history.json", history)
         if validation["macro_f1"] > best:
             best, stale = validation["macro_f1"], 0
             checkpoint = dict(format="contvar_mf_window7_v1", seed=seed, labels=list(LABELS), model_spec=model.spec,
-                state_dict=state_to_save,
+                state_dict={k: v.detach().cpu() for k, v in model.state_dict().items()},
                 epoch=epoch, validation_macro_f1=best, condition=condition, settings=settings,
-                provenance=provenance, encoder_frozen=True,
-                reverse_penalty=bool(addons_active and addon_config.losses["reverse_consistency"]))
-            if addons_active:
-                checkpoint["addons_config"] = addon_config.to_dict()
-                checkpoint["addons_fingerprint"] = addon_config.fingerprint()
-                if aux_store_state is not None:
-                    checkpoint["aux_store_state"] = aux_store_state
+                provenance=provenance, encoder_frozen=True, reverse_penalty=False)
             atomic_torch_save(checkpoint, destination / "best.pt")
         else:
             stale += 1
@@ -236,36 +182,13 @@ def fit(condition, datasets, device, destination, settings, provenance, resume=F
         print(f"RUN {condition['number']:02d}/48 {condition['name']} epoch={epoch} "
               f"loss={history[-1]['train_loss']:.4f} val_F1={validation['macro_f1']:.4f} "
               f"elapsed={elapsed_before+time.monotonic()-started:.1f}s", flush=True)
-    model, checkpoint = load_decoder(destination / "best.pt", device, anc2vec_table=datasets["train"].store.go)
-    if addons_active:
-        validation, prediction, val_logits = evaluate(model, loaders["val"], device, return_logits=True)
-        if addon_config.evaluation["save_logits"]:
-            np.save(destination / "val_logits.npy", val_logits)
-        temperature = None
-        val_probs_raw = addons_mod.softmax_np(val_logits) if val_logits.shape[-1] == 3 else None
-        val_probs = val_probs_raw
-        if addon_config.evaluation["temperature_scaling"] and val_logits.shape[-1] == 3:
-            temperature = addons_mod.fit_temperature(val_logits, datasets["val"].labels)
-            val_probs = addons_mod.apply_temperature(val_logits, temperature)
-            checkpoint["temperature"] = temperature
-            atomic_torch_save(checkpoint, destination / "best.pt")
-        if addon_config.evaluation["diagnostics"] and val_probs is not None:
-            val_diag = addons_mod.evaluate_full_diagnostics(
-                val_probs, datasets["val"].labels, datasets["val"].frame,
-                train_frame=datasets["train"].frame, raw_probs=val_probs_raw, temperature=temperature,
-            )
-            write_json(destination / "val_diagnostics.json", val_diag)
-    else:
-        validation, prediction = evaluate(model, loaders["val"], device)
+    model, checkpoint = load_decoder(destination / "best.pt", device)
+    validation, prediction = evaluate(model, loaders["val"], device)
     write_predictions(prediction, destination / "val_predictions.tsv", datasets["val"].store)
     result = dict(seed=seed, condition=condition, best_epoch=checkpoint["epoch"], epochs_run=len(history),
         parameter_count=sum(p.numel() for p in model.parameters()),
         seconds=elapsed_before + time.monotonic() - started, validation=validation,
         completed=utc_now(), training_rows=len(datasets["train"]), validation_rows=len(datasets["val"]))
-    if addons_active:
-        result["addons_fingerprint"] = addon_config.fingerprint()
-        if "temperature" in checkpoint:
-            result["val_temperature"] = checkpoint["temperature"]
     write_json(destination / "fit_results.json", result)
     if getattr(datasets["train"].store, "allow_combinatorial", False):
         (destination / "last.pt").unlink(missing_ok=True)

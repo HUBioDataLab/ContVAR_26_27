@@ -27,13 +27,8 @@ class FeatureStore:
 
 
 class PairDataset(Dataset):
-    def __init__(self, path, store, window_mode="none", frame=None,
-                 aux_array=None, go_dag_idx=None, go_pubmed_idx=None, need_raw_windows=False):
+    def __init__(self, path, store, window_mode="none", frame=None):
         self.path, self.store, self.window_mode = path, store, window_mode
-        self.aux_array = None if aux_array is None else torch.as_tensor(aux_array, dtype=torch.float32)
-        self.go_dag_idx = None if go_dag_idx is None else torch.as_tensor(go_dag_idx, dtype=torch.long)
-        self.go_pubmed_idx = None if go_pubmed_idx is None else torch.as_tensor(go_pubmed_idx, dtype=torch.long)
-        self.need_raw_windows = bool(need_raw_windows)
         self.frame = pd.read_csv(path, sep="\t", keep_default_na=False) if frame is None else frame.copy()
         self.frame = self.frame.reset_index(drop=True)
         if self.frame.empty or not self.frame.namespace.eq("molecular_function").all():
@@ -66,15 +61,9 @@ class PairDataset(Dataset):
             wi = self.indices[f"{side}_window"][index]
             if self.window_mode == "mean":
                 result[side]["window"] = self.store.window_means[wi]
-            if self.window_mode in ("pair_mean", "esim") or self.need_raw_windows:
+            elif self.window_mode in ("pair_mean", "esim"):
                 result[f"{side}_window"] = self.store.window_tokens[wi]
                 result[f"{side}_mask"] = self.store.window_masks[wi]
-        if self.aux_array is not None:
-            result["aux"] = self.aux_array[index]
-        if self.go_dag_idx is not None:
-            result["go_dag_idx"] = self.go_dag_idx[index]
-        if self.go_pubmed_idx is not None:
-            result["go_pubmed_idx"] = self.go_pubmed_idx[index]
         return result
 
 
@@ -86,10 +75,4 @@ def model_inputs(batch, device):
         if f"{side}_window" in batch:
             result[f"{side}_window"] = batch[f"{side}_window"].to(device, dtype=torch.float32, non_blocking=True)
             result[f"{side}_mask"] = batch[f"{side}_mask"].to(device, non_blocking=True)
-    if "aux" in batch:
-        result["aux"] = batch["aux"].to(device, dtype=torch.float32, non_blocking=True)
-    if "go_dag_idx" in batch:
-        result["go_dag_idx"] = batch["go_dag_idx"].to(device, non_blocking=True)
-    if "go_pubmed_idx" in batch:
-        result["go_pubmed_idx"] = batch["go_pubmed_idx"].to(device, non_blocking=True)
     return result

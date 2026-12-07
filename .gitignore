@@ -35,13 +35,7 @@ data/*
 # Run Outputs & Checkpoints
 decoder/phase_3_variant_decoder/runs/*.pt
 decoder/phase_3_variant_decoder/runs/*.bak*
-decoder/master_results/
-decoder/third_party/
 encoder/graph_encoder/protein_triplets_data/processed/
-
-# Allow lightweight shared addon assets (~12 MB total) in Git
-!decoder/contvar_addons/assets/
-!decoder/contvar_addons/assets/*.npz
 
 # Unpublished PDFs (keep proposal.pdf tracked)
 docs/ContVAR_Graph_Paper.pdf

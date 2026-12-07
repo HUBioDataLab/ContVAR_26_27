@@ -182,7 +182,6 @@ def write_v5_results(models, output, selected):
 
 
 def main():
-    from ._addons_bridge import contvar_addons
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared", type=Path, default=WORKSPACE / "prepared")
     parser.add_argument("--data", type=Path, default=DATA_ROOT)
@@ -192,12 +191,7 @@ def main():
     parser.add_argument("--phase", choices=("all", "fit", "evaluate"), default="all")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--resume", action="store_true")
-    contvar_addons.add_addon_cli_args(parser)
     args = parser.parse_args()
-    addon_config = contvar_addons.addon_config_from_args(args)
-    if addon_config is not None and not addon_config.any_enabled():
-        addon_config = None
-    args._addon_config = addon_config
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
     torch.set_num_threads(4)
@@ -226,9 +220,6 @@ def main():
     plan = dict(format="contvar_mf_window7_v5_suite" if is_v5 else "contvar_mf_window7_suite_v1",
                 settings=settings, device=args.device, conditions=run_conditions(cohorts), provenance=provenance,
                 test_used_for_selection=False, historical_results_used=False)
-    if addon_config is not None:
-        plan["addons"] = dict(fingerprint=addon_config.fingerprint(), config=addon_config.to_dict())
-        print(f"ADDONS_ENABLED: {addon_config.summary_line()}", flush=True)
     check_output_directory(args.out, plan, args.resume)
     with output_lock(args.out):
         check_output_directory(args.out, plan, args.resume)
@@ -241,55 +232,10 @@ def main():
         run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files)
 
 
-def _prepare_addon_dataset_kwargs(folder, family, split, addon_config, aux_cache, go_index_maps):
-    """Build optional PairDataset kwargs (aux, go_dag_idx, go_pubmed_idx, need_raw_windows) with zero leakage."""
-    if addon_config is None:
-        return {}, None
-    from ._addons_bridge import contvar_addons
-    need_raw_windows = addon_config.modules["window_addon"] == "x6_center_ctx"
-    key = (str(folder), family)
-    if key not in aux_cache:
-        tr_df = pd.read_csv(folder / f"{family}_train.tsv", sep="\t", keep_default_na=False)
-        va_df = pd.read_csv(folder / f"{family}_val.tsv", sep="\t", keep_default_na=False)
-        te_df = pd.read_csv(folder / f"{family}_test.tsv", sep="\t", keep_default_na=False)
-        aux_store = contvar_addons.AuxFeatureStore(addon_config)
-        aux_tr = aux_store.fit_transform_train(tr_df) if addon_config.aux_dim > 0 else None
-        aux_va = aux_store.transform(va_df) if addon_config.aux_dim > 0 else None
-        aux_te = aux_store.transform(te_df) if addon_config.aux_dim > 0 else None
-        aux_cache[key] = dict(
-            aux={"train": aux_tr, "val": aux_va, "test": aux_te},
-            state=aux_store.state_dict() if addon_config.aux_dim > 0 else None,
-            frames={"train": tr_df, "val": va_df, "test": te_df},
-        )
-    df = aux_cache[key]["frames"][split]
-    dag_idx = None
-    pb_idx = None
-    if addon_config.modules["go_dag_gnn"]:
-        if "dag" not in go_index_maps:
-            z = np.load(addon_config.assets["go_dag_path"], allow_pickle=False)
-            go_index_maps["dag"] = {str(g): i for i, g in enumerate(z["go_ids"])}
-        dag_idx = np.array([go_index_maps["dag"].get(str(g), -1) for g in df["matched_go_id"]], dtype=np.int64)
-    if addon_config.modules["pubmedbert_gate"]:
-        if "pb" not in go_index_maps:
-            z = np.load(addon_config.assets["pubmedbert_path"], allow_pickle=False)
-            go_index_maps["pb"] = {str(g): i for i, g in enumerate(z["go_ids"])}
-        pb_idx = np.array([go_index_maps["pb"].get(str(g), -1) for g in df["matched_go_id"]], dtype=np.int64)
-    kwargs = dict(
-        aux_array=aux_cache[key]["aux"][split],
-        go_dag_idx=dag_idx,
-        go_pubmed_idx=pb_idx,
-        need_raw_windows=need_raw_windows,
-    )
-    return kwargs, aux_cache[key]["state"]
-
-
 def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
     settings, provenance, conditions = (plan[key] for key in ("settings", "provenance", "conditions"))
-    addon_config = getattr(args, "_addon_config", None)
     seed, total = settings["seed"], len(conditions)
     args.out.mkdir(parents=True, exist_ok=True)
-    if addon_config is not None:
-        addon_config.save_resolved(args.out / "resolved_addons_config.yaml")
     plan_path = args.out / "plan.json"
     if not plan_path.exists():
         write_json(plan_path, plan)
@@ -298,7 +244,6 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
     for name in source_files:
         (snapshot / name).write_bytes((Path(__file__).parent / name).read_bytes())
     legacy_store = None if is_v5 else FeatureStore(args.prepared, args.data)
-    aux_cache, go_index_maps = {}, {}
     fitted = {}
     started = time.monotonic()
     for cohort in cohorts:
@@ -312,18 +257,10 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
             if args.phase == "evaluate":
                 fitted[name] = json.loads((destination / "fit_results.json").read_text(encoding="utf-8"))
                 continue
-            ds_kwargs = {}
-            aux_state = None
-            for split in ("train", "val"):
-                kw, st = _prepare_addon_dataset_kwargs(folder, condition["family"], split, addon_config, aux_cache, go_index_maps)
-                ds_kwargs[split] = kw
-                if split == "train":
-                    aux_state = st
             datasets = {split: PairDataset(folder / f"{condition['family']}_{split}.tsv",
-                                           store, condition["window_mode"], **ds_kwargs[split]) for split in ("train", "val")}
+                                           store, condition["window_mode"]) for split in ("train", "val")}
             fitted[name] = fit(condition, datasets, torch.device(args.device), destination,
-                               settings, provenance, args.resume,
-                               addon_config=addon_config, aux_store_state=aux_state)
+                               settings, provenance, args.resume)
             del datasets
             write_json(args.out / "training_progress.json", dict(seed=seed, completed=len(fitted), total=total, models=fitted))
         del store
@@ -365,32 +302,14 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
             if args.resume and path.exists() and (destination / "test_predictions.tsv").exists():
                 result = json.loads(path.read_text(encoding="utf-8"))
             else:
-                model, checkpoint = load_decoder(destination / "best.pt", args.device, anc2vec_table=store.go)
+                model, checkpoint = load_decoder(destination / "best.pt", args.device)
                 if (checkpoint["provenance"] != provenance or checkpoint["settings"] != settings
                         or checkpoint["seed"] != seed or checkpoint["condition"] != condition):
                     raise ValueError("Checkpoint provenance or settings mismatch")
-                test_kw, _ = _prepare_addon_dataset_kwargs(folder, condition["family"], "test", addon_config, aux_cache, go_index_maps)
-                dataset = PairDataset(folder / f"{condition['family']}_test.tsv", store, condition["window_mode"], **test_kw)
+                dataset = PairDataset(folder / f"{condition['family']}_test.tsv", store, condition["window_mode"])
                 loader = DataLoader(dataset, batch_size=settings["batch_size"], num_workers=0,
                                     pin_memory=args.device == "cuda")
-                if addon_config is not None:
-                    from ._addons_bridge import contvar_addons
-                    test, prediction, test_logits = evaluate(model, loader, args.device, return_logits=True)
-                    if addon_config.evaluation["save_logits"]:
-                        np.save(destination / "test_logits.npy", test_logits)
-                    if test_logits.shape[-1] == 3 and (addon_config.evaluation["temperature_scaling"] or addon_config.evaluation["diagnostics"]):
-                        raw_p = contvar_addons.softmax_np(test_logits)
-                        temp = checkpoint.get("temperature")
-                        cal_p = contvar_addons.apply_temperature(test_logits, temp) if temp is not None else raw_p
-                        tr_df = aux_cache[(str(folder), condition["family"])]["frames"]["train"]
-                        diag = contvar_addons.evaluate_full_diagnostics(
-                            cal_p, dataset.labels, dataset.frame, train_frame=tr_df,
-                            raw_probs=raw_p, temperature=temp,
-                        )
-                        write_json(destination / "test_diagnostics.json", diag)
-                        test["addons_diagnostics"] = diag["overall"]
-                else:
-                    test, prediction = evaluate(model, loader, args.device)
+                test, prediction = evaluate(model, loader, args.device)
                 write_predictions(prediction, destination / "test_predictions.tsv", store)
                 if not is_v5:
                     prediction.loc[prediction.common_test.astype(str).str.lower().eq("true")].to_csv(
