@@ -30,6 +30,32 @@ def test_verify_run_rejects_a_different_manifest_without_replacing_qa(tmp_path, 
     assert qa_path.read_bytes() == previous_qa
 
 
+def test_qa_records_checked_tables_and_generated_report_files(tmp_path):
+    results = tmp_path / "results"
+    reports = results / "review"
+    summary = {"models": {f"model{i}": {"test": {"macro_f1": 0.5, "common_test": {"macro_f1": 0.4}}}
+                          for i in range(48)}}
+    report_provenance = reports / "report_provenance.json"
+    write_json(report_provenance, dict(summary_sha256="summary", historical_results_used=False,
+                                       report_code_sha256=sha256_file(verify_run.PACKAGE_ROOT / "report.py"),
+                                       figures=["overview"]))
+    rows = "".join(f"{name},0.5,0.4\n" for name in summary["models"])
+    (reports / "tum_deneyler.csv").write_text(f"name,test_macro_f1,common_macro_f1\n{rows}", encoding="utf-8")
+    for name, count in (("window_karsilastirmalari.csv", 32), ("ortak_test_kapsam_farklari.csv", 24),
+                        ("baselines.csv", 12), ("veri_ozeti.csv", 12), ("validation_secimleri.csv", 4)):
+        (reports / name).write_text("row\n" + "1\n" * count, encoding="utf-8")
+    (reports / "figures").mkdir()
+    for name in ("ContVAR_MF_Window7_Rapor.pdf", "figures/overview.png", "figures/stale.png"):
+        (reports / name).write_text(name, encoding="utf-8")
+
+    artifacts = verify_run.verify_old_full_reports(results, reports, summary, "summary")["report_artifacts"]
+    assert artifacts["directory"] == "review"
+    assert artifacts["sha256"]["tum_deneyler.csv"] == sha256_file(reports / "tum_deneyler.csv")
+    assert artifacts["sha256"]["ContVAR_MF_Window7_Rapor.pdf"] == sha256_file(reports / "ContVAR_MF_Window7_Rapor.pdf")
+    assert "figures/overview.png" in artifacts["sha256"]
+    assert "figures/stale.png" not in artifacts["sha256"]
+
+
 @pytest.fixture
 def package_paths(tmp_path, monkeypatch):
     decoder_root = tmp_path / "decoder"
@@ -43,6 +69,7 @@ def package_paths(tmp_path, monkeypatch):
     for name in ("README.md", "run_all.ps1", "offline_run.py", "package_run.py", "requirements.txt"):
         (decoder_root / name).touch()
     write_json(ontology, {})
+    write_json(ontology.with_suffix(".source.json"), {"sha256": sha256_file(ontology)})
     monkeypatch.setattr(package_run, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(package_run, "DECODER_ROOT", decoder_root)
     monkeypatch.setattr(package_run, "PACKAGE_ROOT", package_root)
@@ -53,18 +80,30 @@ def package_paths(tmp_path, monkeypatch):
     return results, prepared, archive
 
 
-def write_package_records(results, prepared, run_format="contvar_mf_window7_suite_v1"):
+def write_package_records(results, prepared, run_format="contvar_mf_window7_suite_v1", *,
+                          reports=None, ontology=None):
     manifest = prepared / "manifest.json"
     plan_path = results / "plan.json"
     summary = results / "summary.json"
     qa = results / "final_qa.json"
-    write_json(manifest, {"ontology": {"version": "original"}})
+    ontology = ontology if ontology is not None else package_run.ONTOLOGY_PATH
+    write_json(manifest, {"ontology": {"sha256": sha256_file(ontology)}})
     plan = dict(format=run_format, provenance={"prepared_manifest_sha256": sha256_file(manifest)})
     write_json(plan_path, plan)
     write_json(summary, {"plan": plan})
+    reports = reports if reports is not None else results / "reports"
+    write_json(reports / "report_provenance.json", {"summary_sha256": sha256_file(summary)})
+    (reports / "figures").mkdir()
+    for name in ("ContVAR_MF_Window7_Rapor.pdf", "tum_deneyler.csv", "figures/overview.png"):
+        (reports / name).write_text(f"Verified report: {name}", encoding="utf-8")
+    report_hashes = {file.relative_to(reports).as_posix(): sha256_file(file)
+                     for file in reports.rglob("*") if file.is_file()}
     write_json(qa, dict(passed=True, checked_models=48, run_format=run_format,
                         plan_sha256=sha256_file(plan_path), summary_sha256=sha256_file(summary),
-                        prepared_manifest_sha256=sha256_file(manifest)))
+                        prepared_manifest_sha256=sha256_file(manifest),
+                        report_artifacts=dict(directory="reports" if reports == results / "reports" else str(reports),
+                                              sha256=report_hashes)))
+    return reports
 
 
 def test_packager_rejects_a_verified_v5_run(package_paths):
@@ -90,9 +129,15 @@ def test_packager_rejects_unbound_records(package_paths, changed):
     assert not archive.exists()
 
 
-def test_packager_exports_bound_old_full_records(package_paths):
+@pytest.mark.parametrize("custom_reports", [False, True])
+def test_packager_exports_bound_old_full_records(package_paths, tmp_path, custom_reports):
     results, prepared, archive = package_paths
-    write_package_records(results, prepared)
+    reports = write_package_records(results, prepared, reports=tmp_path / "review" if custom_reports else None)
+    if custom_reports:
+        stale = results / "reports" / "stale.pdf"
+        stale.parent.mkdir()
+        stale.write_bytes(b"Report from a different run")
+    (reports / "unverified.txt").touch()
     (prepared / "features_window7.h5").touch()
     package_run.main()
 
@@ -102,6 +147,108 @@ def test_packager_exports_bound_old_full_records(package_paths):
             assert z.read(f"data/decoder/results/seed42/{name}") == (results / name).read_bytes()
         assert z.read("data/decoder/prepared/manifest.json") == (prepared / "manifest.json").read_bytes()
         assert "data/decoder/prepared/features_window7.h5" not in z.namelist()
+        prefix = "data/decoder/results/seed42/reports/"
+        names = ("report_provenance.json", "ContVAR_MF_Window7_Rapor.pdf", "tum_deneyler.csv", "figures/overview.png")
+        assert sorted(name for name in z.namelist() if name.startswith(prefix)) == sorted(prefix + name for name in names)
+        for name in names:
+            assert z.read(prefix + name) == (reports / name).read_bytes()
+
+
+@pytest.mark.parametrize("changed", ["modified", "missing"])
+def test_packager_preserves_previous_zip_if_verified_report_changed(package_paths, changed):
+    results, prepared, archive = package_paths
+    reports = write_package_records(results, prepared)
+    package_run.main()
+    original = archive.read_bytes()
+    pdf = reports / "ContVAR_MF_Window7_Rapor.pdf"
+
+    if changed == "modified":
+        pdf.write_bytes(b"Different report")
+        error = ValueError
+    else:
+        pdf.unlink()
+        error = FileNotFoundError
+    with pytest.raises(error, match=pdf.name):
+        package_run.main()
+    assert archive.read_bytes() == original
+    assert list(archive.parent.iterdir()) == [archive]
+
+
+def test_packager_requires_report_hashes_in_qa(package_paths):
+    results, prepared, archive = package_paths
+    write_package_records(results, prepared)
+    qa_path = results / "final_qa.json"
+    qa = json.loads(qa_path.read_bytes())
+    del qa["report_artifacts"]
+    write_json(qa_path, qa)
+
+    with pytest.raises(ValueError, match="Rerun decoder.contvar_mf.verify_run"):
+        package_run.main()
+    assert not archive.exists()
+
+
+def test_packager_accepts_the_verified_copy_in_a_restored_archive_layout(package_paths, tmp_path):
+    results, prepared, archive = package_paths
+    reports = write_package_records(results, prepared)
+    qa_path = results / "final_qa.json"
+    qa = json.loads(qa_path.read_bytes())
+    qa["report_artifacts"]["directory"] = str(tmp_path / "missing-original-location")
+    write_json(qa_path, qa)
+    package_run.main()
+    with ZipFile(archive) as z:
+        name = "ContVAR_MF_Window7_Rapor.pdf"
+        assert z.read(f"data/decoder/results/seed42/reports/{name}") == (reports / name).read_bytes()
+
+
+@pytest.mark.parametrize("custom_ontology", [False, True])
+def test_package_restores_matching_ontology_and_sidecar(package_paths, tmp_path, monkeypatch, custom_ontology):
+    results, prepared, archive = package_paths
+    ontology = tmp_path / "custom/go-release.json" if custom_ontology else package_run.ONTOLOGY_PATH
+    write_json(ontology, {"graphs": [{"id": "test ontology", "nodes": []}]})
+    source_path = ontology.with_suffix(".source.json")
+    write_json(source_path, {"sha256": sha256_file(ontology), "source_url": "synthetic"})
+    write_package_records(results, prepared, ontology=ontology)
+    package_run.main(ontology if custom_ontology else None)
+
+    restored = tmp_path / "restored/data/decoder/ontology/go-basic.json"
+    restored.parent.mkdir(parents=True)
+    with ZipFile(archive) as z:
+        for input_path, output_path in ((ontology, restored), (source_path, restored.with_suffix(".source.json"))):
+            content = z.read(f"data/decoder/ontology/{output_path.name}")
+            assert content == input_path.read_bytes()
+            output_path.write_bytes(content)
+    monkeypatch.setattr(prepare, "ONTOLOGY_PATH", restored)
+    monkeypatch.setattr(prepare, "DECODER_ROOT", tmp_path / "restored/decoder")
+    output = tmp_path / "restored-preparation"
+    with pytest.raises(FileNotFoundError, match="go_terms_embeddings_anc2vec"):
+        prepare.prepare(tmp_path / "inputs", output, restored)
+    assert json.loads((output / "ontology_provenance.json").read_bytes())["sha256"] == sha256_file(ontology)
+
+
+def test_package_archives_default_ontology_source_record(package_paths):
+    results, prepared, archive = package_paths
+    ontology = package_run.ONTOLOGY_PATH
+    ontology.with_suffix(".source.json").unlink()
+    source = package_run.DECODER_ROOT / "ontology/go-basic.source.json"
+    write_json(source, {"sha256": sha256_file(ontology)})
+    write_package_records(results, prepared)
+    package_run.main()
+    with ZipFile(archive) as z:
+        assert z.read("data/decoder/ontology/go-basic.source.json") == source.read_bytes()
+
+
+@pytest.mark.parametrize("changed", ["ontology", "sidecar"])
+def test_packager_rejects_ontology_or_source_from_another_preparation(package_paths, changed):
+    results, prepared, archive = package_paths
+    write_package_records(results, prepared)
+    ontology = package_run.ONTOLOGY_PATH
+    if changed == "ontology":
+        write_json(ontology, {"version": "different"})
+    else:
+        write_json(ontology.with_suffix(".source.json"), {"sha256": "0" * 64})
+    with pytest.raises(ValueError, match="SHA-256 disagrees"):
+        package_run.main()
+    assert not archive.exists()
 
 
 @pytest.mark.parametrize("source_kind", ["custom", "default_sidecar", "default_fallback"])

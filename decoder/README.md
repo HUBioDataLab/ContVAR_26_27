@@ -83,6 +83,11 @@ aşaması seçilebilir. Paket, varsayılan doğrulanmış sonucu
 `data/decoder/deliverables/` altına ZIP olarak yazar. `package` adımı old/full
 planı, ona ait QA kaydını ve eşleşen hazırlık manifestini gerektirir. Eski QA
 kayıtlarını ilgili koşuyla `verify` adımını çalıştırarak yenileyebilirsiniz.
+Özel rapor dizini kullanıldıysa `verify_run --reports` ile kaydedilen dosyalar
+ZIP’in `reports/` bölümüne girer. Hazırlıkta başka konumdan bir ontoloji
+kullanıldıysa `python -m decoder.package_run --ontology <yol>` ile onun
+JSON dosyasını seçebilirsiniz. Ayrıntılar
+[doğrulama belgesinde](../docs/DECODER_DOGRULAMA_DUZELTMELERI.md).
 
 ## Eski deneylere erişim
 

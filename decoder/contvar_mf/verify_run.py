@@ -3,6 +3,7 @@ import argparse
 import json
 from collections import Counter, defaultdict
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,41 @@ from .train import seed_everything
 from .util import (DECODER_ROOT, DEFAULT_RESULTS, LABELS, PACKAGE_ROOT, PREPARED_ROOT,
                    sha256_file, utc_now, write_json)
 from .v5 import V5_FORMAT, V5Bundle, V5FeatureStore
+
+
+def verify_old_full_reports(root, reports, summary, summary_sha256):
+    reports = reports.resolve()
+    tables = {"tum_deneyler.csv": 48, "window_karsilastirmalari.csv": 32,
+              "ortak_test_kapsam_farklari.csv": 24, "baselines.csv": 12,
+              "veri_ozeti.csv": 12, "validation_secimleri.csv": 4}
+    contents = {name: (reports / name).read_bytes() for name in ("report_provenance.json", *tables)}
+    provenance = json.loads(contents["report_provenance.json"])
+    assert provenance["summary_sha256"] == summary_sha256 and not provenance["historical_results_used"]
+    assert provenance["report_code_sha256"] == sha256_file(PACKAGE_ROOT / "report.py")
+
+    frames = {name: pd.read_csv(BytesIO(contents[name])) for name in tables}
+    for name, expected_rows in tables.items():
+        assert len(frames[name]) == expected_rows, (name, len(frames[name]))
+    exported = frames["tum_deneyler.csv"]
+    assert exported.name.nunique() == 48
+    for row in exported.itertuples():
+        expected = summary["models"][row.name]
+        assert np.isclose(row.test_macro_f1, expected["test"]["macro_f1"])
+        assert np.isclose(row.common_macro_f1, expected["test"]["common_test"]["macro_f1"])
+
+    hashes = {name: sha256(content).hexdigest() for name, content in contents.items()}
+    for name in ("ContVAR_MF_Window7_Rapor.pdf", "SONUCLAR.html", "SONUCLAR.md", "filtre_dokumu.csv"):
+        path = reports / name
+        if path.is_file():
+            hashes[name] = sha256_file(path)
+    figures = set(provenance.get("figures", []))
+    for path in sorted((reports / "figures").glob("*")):
+        if path.is_file() and path.stem in figures and path.suffix in (".png", ".svg"):
+            hashes[path.relative_to(reports).as_posix()] = sha256_file(path)
+    root = root.resolve()
+    directory = reports.relative_to(root).as_posix() if reports.is_relative_to(root) else str(reports)
+    return dict(exported_tables_checked=tables, extra_training_runs=0,
+                report_artifacts=dict(directory=directory, sha256=hashes))
 
 
 def main():
@@ -189,22 +225,7 @@ def main():
             assert row.combinatorial_rows == test.get("combinatorial", {}).get("n", 0)
     else:
         reports = args.reports or root / "reports"
-        report = json.loads((reports / "report_provenance.json").read_text(encoding="utf-8"))
-        assert report["summary_sha256"] == result["summary_sha256"] and not report["historical_results_used"]
-        assert report["report_code_sha256"] == sha256_file(PACKAGE_ROOT / "report.py")
-        tables = {"tum_deneyler.csv": 48, "window_karsilastirmalari.csv": 32,
-                  "ortak_test_kapsam_farklari.csv": 24, "baselines.csv": 12,
-                  "veri_ozeti.csv": 12, "validation_secimleri.csv": 4}
-        for filename, expected_rows in tables.items():
-            table = pd.read_csv(reports / filename)
-            assert len(table) == expected_rows, (filename, len(table))
-        exported = pd.read_csv(reports / "tum_deneyler.csv")
-        assert exported.name.nunique() == 48
-        for row in exported.itertuples():
-            expected = summary["models"][row.name]
-            assert np.isclose(row.test_macro_f1, expected["test"]["macro_f1"])
-            assert np.isclose(row.common_macro_f1, expected["test"]["common_test"]["macro_f1"])
-        result.update(exported_tables_checked=tables, extra_training_runs=0)
+        result.update(verify_old_full_reports(root, reports, summary, result["summary_sha256"]))
     for path, key in ((plan_path, "plan_sha256"), (summary_path, "summary_sha256"),
                       (manifest_path, "prepared_manifest_sha256")):
         if sha256_file(path) != result[key]:
