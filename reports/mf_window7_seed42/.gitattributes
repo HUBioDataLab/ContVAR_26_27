@@ -1,0 +1,2 @@
+# Preserve the CSV bytes recorded for the original experiment.
+*.csv -text

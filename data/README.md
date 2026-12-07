@@ -2,6 +2,10 @@
 
 All large datasets, embeddings, and sequence dictionaries are consolidated here and excluded from Git tracking.
 
+The MF decoder uses separate local inputs and outputs under `data/decoder/`.
+See the [decoder guide](../decoder/README.md) for the V5 bundle, the old/full
+dataset and the default output paths.
+
 ```text
 data/
 ├── embeddings/

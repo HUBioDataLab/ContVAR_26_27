@@ -54,7 +54,8 @@ ContVAR_26_27/
 │
 ├── decoder/                       # Variant–GO effect classification models
 │   ├── phase_3_variant_decoder/   # Baseline decoders (MLP, Cascade, Parallel), data loaders & metrics
-│   ├── new_decoder/               # New GO-conditioned attention & local-comparison (`LOCAL_PAIR`) decoder
+│   ├── contvar_mf/                # GO-conditioned window-7 decoder and V5 experiments
+│   ├── tests/                     # MF decoder tests
 │   └── example_load.py            # Quick verification script to load WT/VAR/Window/GO batches
 │
 ├── data/                          # Local datasets & embeddings (git-ignored; see Section 4)
@@ -66,6 +67,9 @@ ContVAR_26_27/
 └── docs/
     └── proposal.pdf               # Full BBM479 Project Proposal Report
 ```
+
+See the [decoder guide](decoder/README.md) for current experiment commands and the
+[migration review notes](docs/DECODER_REFAKTOR_INCELEME.md) for code history and test coverage.
 
 ---
 
