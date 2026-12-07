@@ -2,8 +2,7 @@
 
 Ekipçe tüm decoder deneylerinde **kod kopyalamadan**, tek bir standart **YAML config + CLI aç-kapa (`on`/`off`)** sistemiyle biyolojik kısıtları, 43 yardımcı özelliği, GO ontoloji grafını (`MF GO-DAG`), `PubMedBERT` tanım kapısını, ek başlıkları (`X6`, `X2`), val-only kalibrasyonu ve `Late Fusion / HistGBDT` hibritini takıp çıkarabilen ortak modüler eklenti kütüphanesidir.
 
-> **Detaylı sıfırdan anlatım ve satır-satır kod entegrasyonu için:** [user_manual_nihat.md](user_manual_nihat.md)  
-> **43 auxiliary özelliğin birebir formülleri, gerçek `first1022` dağılımları, kapsama yüzdeleri ve bilinen sorunları (concerns) için:** [AUX_FEATURES_REFERENCE.md](AUX_FEATURES_REFERENCE.md)
+> **Detaylı sıfırdan anlatım ve satır-satır kod entegrasyonu için mutlaka bak:** [user_manual_nihat.md](user_manual_nihat.md)
 
 ---
 

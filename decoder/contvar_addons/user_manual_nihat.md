@@ -47,13 +47,9 @@ Bu eklenti kütüphanesi (`decoder/contvar_addons/`) şu iki prensiple tasarland
 
 ---
 
-### 2.2) 6 Grup ve 43 Auxiliary Özelliğin Özeti (`aux_features`)
+### 2.2) 6 Grup ve 43 Auxiliary Özelliğin Tam Listesi (`aux_features`)
 
-> **ÖNEMLİ — Ayrıntılı Teknik Referans, Formüller ve Concern'ler:**  
-> Her bir özelliğin **birebir matematiksel formülü, kaynak script satırları, `first1022` (`n = 39.784`) üzerinde ölçülmüş gerçek dağılımları (`NonZero%`, `Min`, `Medyan`, `Ort`, `Max`), eksik veri davranışı ve dürüst risk/sızıntı analizi** için ayrı teknik belgeye bak: **[AUX_FEATURES_REFERENCE.md](AUX_FEATURES_REFERENCE.md)**  
-> Ham veriden yeniden üretim script'leri ise **[feature_builders/](feature_builders/README.md)** klasöründedir.
-
-Her grubun başında `enabled: on/off` ana anahtarı, altında ise her özelliğin kendi `on/off` anahtarı vardır. Kapsama özeti (`first1022` MF): `biophysical` **%100**, `esm2_evolutionary` **%100**, `alphafold_3d` **%65.1**, `proteinmpnn_ddg` **%65.1**, `uniprot_3d_domain_go` **%90.6**, `detango` **%65.1** (yalnız train'de fit).
+Her grubun başında `enabled: on/off` ana grubu, altında ise her özelliğin kendi `on/off` anahtarı vardır.
 
 1. **`biophysical` (15 özellik — dış dosya gerektirmez, mutasyon dizisinden anında hesaplanır):**
    - `grantham_dist`: WT→MUT kimyasal uzaklığı (Grantham 1974).

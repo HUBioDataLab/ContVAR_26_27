@@ -55,10 +55,7 @@ ContVAR_26_27/
 ├── decoder/                       # Variant–GO effect classification models
 │   ├── phase_3_variant_decoder/   # Baseline decoders (MLP, Cascade, Parallel), data loaders & metrics
 │   ├── new_decoder/               # New GO-conditioned attention & local-comparison (`LOCAL_PAIR`) decoder
-│   ├── contvar_addons/            # Optional on/off modular addons (YAML/CLI aux features, GO-DAG, symmetry, fusion)
 │   └── example_load.py            # Quick verification script to load WT/VAR/Window/GO batches
-│
-├── reports/                       # Shared team & academic PDF reports (tracked in Git)
 │
 ├── data/                          # Local datasets & embeddings (git-ignored; see Section 4)
 │   ├── embeddings/                # Protein H5 files (global, local, window) & GO Anc2vec NPZ

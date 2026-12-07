@@ -38,11 +38,6 @@ _GRANTHAM_V = {
     "G": 3, "H": 96, "I": 111, "L": 111, "K": 119, "M": 105, "F": 132,
     "P": 32.5, "S": 32, "T": 61, "W": 170, "Y": 136, "V": 84,
 }
-_VOLUME = {
-    "A": 88.6, "R": 173.4, "N": 114.1, "D": 111.1, "C": 108.5, "Q": 143.8, "E": 138.4,
-    "G": 60.1, "H": 153.2, "I": 166.7, "L": 166.7, "K": 168.6, "M": 162.9, "F": 189.9,
-    "P": 112.7, "S": 89.0, "T": 116.1, "W": 227.8, "Y": 193.6, "V": 140.0,
-}
 _KYTE = {
     "A": 1.8, "R": -4.5, "N": -3.5, "D": -3.5, "C": 2.5, "Q": -3.5, "E": -3.5,
     "G": -0.4, "H": -3.2, "I": 4.5, "L": 3.8, "K": -3.9, "M": 1.9, "F": 2.8,
@@ -109,11 +104,11 @@ def compute_biophysical_row(mutations_str: str, is_alanine_flag: float | None = 
         b_l.append(_blosum(wt, mut) / 10.0)
         dc_l.append(_CHARGE.get(mut, 0.0) - _CHARGE.get(wt, 0.0))
         dh_l.append((_KYTE.get(mut, 0.0) - _KYTE.get(wt, 0.0)) / 9.0)
-        dv_l.append((_VOLUME.get(mut, 130.0) - _VOLUME.get(wt, 130.0)) / 170.0)
+        dv_l.append((_GRANTHAM_V.get(mut, 80.0) - _GRANTHAM_V.get(wt, 80.0)) / 170.0)
         dp_l.append((_GRANTHAM_P.get(mut, 8.0) - _GRANTHAM_P.get(wt, 8.0)) / 8.0)
         if wt in ("P", "G") or mut in ("P", "G"):
             pro_gly = 1.0
-        if (wt in ("F", "W", "Y")) != (mut in ("F", "W", "Y")):
+        if wt in ("F", "W", "Y") or mut in ("F", "W", "Y"):
             arom = 1.0
         if wt == "C" or mut == "C":
             cys = 1.0
@@ -131,14 +126,14 @@ def compute_biophysical_row(mutations_str: str, is_alanine_flag: float | None = 
     return np.array([
         float(np.mean(g_l)),
         float(np.mean(b_l)),
-        dc, float(np.mean(np.abs(dc_l))),
-        dh, float(np.mean(np.abs(dh_l))),
-        dv, float(np.mean(np.abs(dv_l))),
+        dc, abs(dc),
+        dh, abs(dh),
+        dv, abs(dv),
         float(np.mean(dp_l)),
         pro_gly, arom, cys,
         rel_pos,
         is_ala,
-        math.log1p(len(subs)),
+        math.log1p(len(subs)) / 3.0,
     ], dtype=np.float32)
 
 
