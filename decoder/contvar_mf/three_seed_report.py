@@ -25,6 +25,7 @@ REFERENCE_PROVENANCE = (
     "offline_runner_sha256", "torch_version", "numpy_version", "gpu",
 )
 V5_CONDITIONS = run_conditions(("mean", "distance"))
+OVERLAP_FIELDS = ("easy_test_in_train", "hard_test_in_train", "hard_test_in_train_or_val")
 
 
 def read_json(path):
@@ -80,7 +81,7 @@ def verify_comparability(runs, baselines):
         if baselines[seed] != baselines[42]:
             raise ValueError(f"Deterministic baselines differ between seeds 42 and {seed}")
     if runs[43]["plan"]["provenance"] != runs[44]["plan"]["provenance"]:
-        raise ValueError("New seeds were produced with different code or provenance")
+        raise ValueError("Seeds 43 and 44 were produced with different code or provenance")
 
 
 def score_fields(result):
@@ -211,12 +212,62 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def report_metadata(runs, summary_hashes, evidence):
+    if not isinstance(evidence, dict):
+        raise ValueError("Report evidence must be a JSON object")
+    counts = {str(seed): len(run["models"]) for seed, run in runs.items()}
+    metadata = dict(total_runs=sum(counts.values()), runs_by_seed=counts)
+    origins = {}
+    run_evidence = evidence.get("runs", {})
+    if not isinstance(run_evidence, dict):
+        raise ValueError("Run evidence must be a JSON object keyed by seed")
+    for seed, entry in run_evidence.items():
+        if not isinstance(entry, dict) or seed not in summary_hashes or entry.get("summary_sha256") != summary_hashes[seed]:
+            raise ValueError(f"Run origin record disagrees with the input summary for seed {seed}")
+        origin = entry.get("origin")
+        if origin not in ("new", "reused"):
+            raise ValueError(f"Run origin must be 'new' or 'reused' for seed {seed}")
+        origins[seed] = origin
+    if origins:
+        metadata["run_origins"] = origins
+    if origins.keys() == counts.keys():
+        metadata["new_runs"] = sum(counts[seed] for seed, origin in origins.items() if origin == "new")
+
+    if "overlap_audit" in evidence:
+        audit = evidence["overlap_audit"]
+        if not isinstance(audit, dict):
+            raise ValueError("Overlap audit evidence must be a JSON object")
+        seed = audit.get("seed")
+        if type(seed) is not int or seed not in runs or audit.get("summary_sha256") != summary_hashes[str(seed)]:
+            raise ValueError("Overlap audit disagrees with the input summary")
+        expected_manifest = runs[seed]["plan"]["provenance"]["prepared_manifest_sha256"]
+        if audit.get("prepared_manifest_sha256") != expected_manifest:
+            raise ValueError("Overlap audit disagrees with the input preparation manifest")
+        overlap = {name: audit.get(name) for name in OVERLAP_FIELDS}
+        if any(type(count) is not int or count < 0 for count in overlap.values()):
+            raise ValueError("Overlap audit counts must be nonnegative integers")
+        if overlap["hard_test_in_train_or_val"] < overlap["hard_test_in_train"]:
+            raise ValueError("Hard overlap with train and validation cannot be smaller than train overlap")
+        metadata["overlap_audit"] = dict(seed=seed, summary_sha256=summary_hashes[str(seed)],
+                                         prepared_manifest_sha256=expected_manifest, **overlap)
+    return metadata
+
+
 def report_text(tables):
+    total = len(tables["conditions_by_seed"])
     lines = [
         "# V5 decoder deneyleri üç seed sonuçları", "",
         "Seed 42, 43 ve 44 için aynı V5 MF verisi, dondurulmuş Mean ve Distance encoder çıktıları, "
-        "96 yeni eğitim ve CPU üzerinde koşul başına aynı ayarlar kullanıldı. Seed 42 daha önceki "
-        "doğrulanmış çalışmadan alındı. Her seed kendi 48 validation seçimini testten önce kilitledi.", "",
+        f"CPU üzerinde koşul başına aynı ayarlar ve toplam {total} doğrulanmış eğitim koşusu kullanıldı. "
+        "Her seed kendi checkpoint seçimlerini testten önce kilitledi.", "",
+    ]
+    if "new_runs" in tables:
+        lines += [f"Kaydedilen koşu kökenlerine göre {tables['new_runs']} koşu bu deney için yeni çalıştırıldı.", ""]
+    if "run_origins" in tables:
+        labels = {"new": "yeni çalıştırıldı", "reused": "önceki çalışmadan alındı"}
+        lines += [f"- Seed {seed} {labels[origin]}."
+                  for seed, origin in sorted(tables["run_origins"].items())] + [""]
+    lines += [
         "SS, üç seed üzerinden örneklem standart sapmasıdır (n−1). Eşleştirilmiş farkların işareti "
         "sağdaki seçeneğin skoru eksi soldaki seçeneğin skorudur.", "",
         "## Validation ile her seed için seçilen decoder'lar", "",
@@ -258,12 +309,15 @@ def report_text(tables):
     lines += [
         "", "## Baseline ve deneysel sınırlılıklar", "",
         "- Üç seed'in genel çoğunluk, GO çoğunluk ve protein–GO çoğunluk baseline dosyaları içerik olarak birebir aynı.",
-        "- Danışmanın hazırladığı V5 split'leri korundu. Denetim, her iki encoder'da Easy testte 5 ve Hard testte "
-        "9 satırın sayısal girdisinin train'de de bulunduğunu gösterdi. Validation da hesaba katılınca Hard "
-        "testte 10 benzersiz satır etkilendi. Seed 42'nin bu test satırları dışarıda tutularak yapılan "
-        "duyarlılık hesabında Macro-F1 değişiminin mutlak değeri 0,001'in altında kaldı.",
-        "- Arşiv Phase 0 ve Phase 1 listelerinde potansiyel protein maruziyeti var. Listeler iki V5 encoder "
-        "checkpoint'inin gerçek eğitim üyeliğine kesin olarak bağlanamadı.",
+    ]
+    if "overlap_audit" in tables:
+        audit = tables["overlap_audit"]
+        lines.append(
+            f"- Seed {audit['seed']} ile eşleşen denetimde Easy testte {audit['easy_test_in_train']} ve "
+            f"Hard testte {audit['hard_test_in_train']} satırın sayısal girdisi train ile eşleşti. "
+            f"Train veya validation ile eşleşen Hard test satırı sayısı {audit['hard_test_in_train_or_val']}."
+        )
+    lines += [
         "", "## Ayrıntılı tablolar", "",
         "- [Koşul ve seed bazında metrikler, alt kümeler ve epoch](conditions_by_seed.csv)",
         "- [Sabit koşul ortalamaları, SS, min, max ve sınıf metrikleri](condition_summary.csv)",
@@ -273,7 +327,7 @@ def report_text(tables):
         "- [Her sabit eşleşmenin üç seed özeti](paired_differences_summary.csv)",
         "- [Karşılaştırma özeti](comparison_overview.csv)",
         "- [Baseline eşitliği](baselines_equal.json)",
-        "- [Seed 42 denetim raporu](../v5_seed42_audit/DENETIM_V5_SEED42.md)", "",
+        "",
     ]
     return "\n".join(lines)
 
@@ -283,27 +337,32 @@ def main():
     for seed in SEEDS:
         parser.add_argument(f"--seed{seed}", type=Path, default=OUTPUT_ROOT / f"v5_mf_window7_seed{seed}")
     parser.add_argument("--out", type=Path, default=OUTPUT_ROOT / "v5_three_seed")
+    parser.add_argument("--evidence", type=Path, help="Optional JSON with hash-bound run origins and overlap audit")
     args = parser.parse_args()
     roots = {seed: getattr(args, f"seed{seed}").resolve() for seed in SEEDS}
     out = args.out.resolve()
     if any(out == path or path in out.parents for path in roots.values()):
         parser.error("--out must be separate from the input run directories")
-    runs, baselines = {}, {}
+    runs, baselines, summary_hashes = {}, {}, {}
     for seed, path in roots.items():
+        summary_path = path / "summary.json"
+        summary_hashes[str(seed)] = sha256_file(summary_path)
         runs[seed], baselines[seed] = read_run(path, seed)
+        if sha256_file(summary_path) != summary_hashes[str(seed)]:
+            raise ValueError(f"Input summary changed while it was read: {summary_path}")
     verify_comparability(runs, baselines)
     tables = aggregate(runs)
+    metadata = report_metadata(runs, summary_hashes, read_json(args.evidence) if args.evidence else {})
+    result = dict(seeds=list(SEEDS), sample_standard_deviation=True, baseline_exact_equality=True,
+                  input_run_roots={seed: str(path) for seed, path in roots.items()},
+                  input_summary_sha256=summary_hashes, validation_selection_only=True, **metadata, **tables)
     out.mkdir(parents=True, exist_ok=True)
     for name, rows in tables.items():
         write_csv(out / f"{name}.csv", rows)
     write_json(out / "baselines_equal.json", dict(seeds=list(SEEDS), exact_equality=True,
                                                  baselines=baselines[42]))
-    write_json(out / "three_seed_results.json", dict(
-        seeds=list(SEEDS), new_runs=96, sample_standard_deviation=True, baseline_exact_equality=True,
-        input_run_roots={seed: str(path) for seed, path in roots.items()},
-        input_summary_sha256={seed: sha256_file(path / "summary.json") for seed, path in roots.items()},
-        validation_selection_only=True, **tables))
-    (out / "THREE_SEED_RESULTS.md").write_text(report_text(tables), encoding="utf-8")
+    write_json(out / "three_seed_results.json", result)
+    (out / "THREE_SEED_RESULTS.md").write_text(report_text(result), encoding="utf-8")
     print(f"THREE_SEED_RESULTS_COMPLETE {out}", flush=True)
 
 

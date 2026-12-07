@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -33,7 +34,9 @@ def boolean_column(values, name):
 
 
 def ontology_namespaces(path):
-    graph = json.loads(Path(path).read_text(encoding="utf-8"))["graphs"][0]
+    raw = Path(path).read_bytes()
+    digest = sha256(raw).hexdigest()
+    graph = json.loads(raw)["graphs"][0]
     table = {}
     for node in graph["nodes"]:
         if not re.search(r"/GO_\d{7}$", node["id"]):
@@ -48,8 +51,7 @@ def ontology_namespaces(path):
         for p in properties:
             if p["pred"].endswith("#hasAlternativeId") and re.fullmatch(r"GO:\d{7}", p["val"]):
                 table[p["val"]] = {**record, "go_id": p["val"]}
-    return table, dict(graph_id=graph.get("id"), version=graph.get("meta", {}).get("version"),
-                       sha256=sha256_file(path))
+    return table, dict(graph_id=graph.get("id"), version=graph.get("meta", {}).get("version"), sha256=digest)
 
 
 def annotate_augmentation(frame):
@@ -188,13 +190,12 @@ def prepare(data=DATA_ROOT, output=PREPARED_ROOT, ontology=ONTOLOGY_PATH):
     ns, ontology_meta = ontology_namespaces(ontology)
     source_path = ontology.with_suffix(".source.json")
     if not source_path.is_file() and ontology.resolve() == ONTOLOGY_PATH:
-        recorded = DECODER_ROOT / "ontology/go-basic.source.json"
-        source = json.loads(recorded.read_text(encoding="utf-8"))
-        if source["sha256"] != ontology_meta["sha256"]:
-            raise ValueError(f"Ontology hash differs from the recorded release. Supply {source_path}.")
-    else:
-        source = json.loads(source_path.read_text(encoding="utf-8"))
-    write_json(output / "ontology_provenance.json", {**ontology_meta, **source})
+        source_path = DECODER_ROOT / "ontology/go-basic.source.json"
+    source = json.loads(source_path.read_text(encoding="utf-8"))
+    recorded_hash = source.get("sha256")
+    if not isinstance(recorded_hash, str) or recorded_hash.lower() != ontology_meta["sha256"]:
+        raise ValueError(f"Ontology SHA-256 does not match {source_path}: {ontology}")
+    write_json(output / "ontology_provenance.json", {**source, **ontology_meta})
     go = GOEmbeddingTable(data / "embeddings/go_terms_embeddings_anc2vec.npz")
     sequences_path = data / "sequences/uniprot_dict.json"
     raw_sequences = json.loads(sequences_path.read_text(encoding="utf-8"))

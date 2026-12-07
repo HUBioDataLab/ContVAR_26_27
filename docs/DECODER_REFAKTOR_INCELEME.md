@@ -7,6 +7,9 @@ PR #4’te gelmiş ve taban commit’e kadar geri alınmış. Ekipte güncel ola
 kullanılan veri paketi ve repoda takip edilmeyen betikler hakkında teyit bekleyen
 noktalar aşağıdaki inceleme bölümünde.
 
+`2993dc5` sonrasındaki manifest, paketleme, üç seed raporu ve ontoloji
+düzeltmeleri [ayrı doğrulama belgesinde](DECODER_DOGRULAMA_DUZELTMELERI.md) açıklanıyor.
+
 ## Neden bu düzenleme yapıldı?
 
 `decoder/new_decoder/` kökünde ilk penceresiz GO-conditioned decoder vardı.
@@ -67,8 +70,8 @@ dosyaları gerekir. Yeni komut örnekleri [decoder rehberinde](../decoder/README
    raporu yalnız mean encoder ile 72 fit tarif ediyor. Bu checkout’taki
    `three_seed_report.py`, seed başına 48 mean/distance koşusu bekliyor.
    `first1022` raporunu üreten komutu, manifesti ve commit’i teyit edin.
-   `three_seed_report.py` metni ayrıca seed 42’nin mevcut sonuçtan geldiğini
-   varsayıyor. Üç seed de yeni çalıştırılırsa bu anlatımın uygunluğunu kontrol edin.
+   Üç seed raporuna köken bilgisi ekleniyorsa hash’lerin ve `--evidence`
+   kayıtlarının gerçek koşulara ait olduğunu kontrol edin.
 3. **Eski deney ve Addons kullanımı.** Eski `predict.py` veya V1’e günlük
    kullanımda ihtiyaç olup olmadığını kontrol edin. Addons kullanan ekip
    komutları varsa kullandıkları branch ve patch’i paylaşın. Bu düzenleme

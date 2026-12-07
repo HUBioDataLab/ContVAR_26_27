@@ -44,14 +44,17 @@ $results = "data/decoder/v5_mf_window7_seed42"
 Suite önce 48 koşuyu eğitir ve validation Macro-F1 ile checkpoint’leri
 kilitler. Ardından test tahminlerini, `summary.json`, `all_runs.csv` ve
 eşleştirilmiş encoder karşılaştırmalarını üretir. `report` özeti, `verify_run`
-ise `final_qa.json` dosyasını aynı koşu dizinine yazar.
+ise `final_qa.json` dosyasını aynı koşu dizinine yazar. QA kaydı doğrulanan
+plan, sonuç özeti ve hazırlık manifestinin SHA‑256 değerlerini taşır.
 
 `--out` atlandığında V5 sonucu hazırlanan dizinin yanına `_seed<seed>` ekiyle
 yazılır. Üç seed birleştirmesi için 42, 43 ve 44 numaralı doğrulanmış CPU
 koşuları gerekir. Yukarıdaki dizin adlarıyla
 `python -m decoder.contvar_mf.three_seed_report` sonucu
 `data/decoder/v5_three_seed/` altına yazar. Özel koşu dizinleri için
-`--seed42`, `--seed43` ve `--seed44` kullanılabilir.
+`--seed42`, `--seed43` ve `--seed44` kullanılabilir. Rapor toplam koşu sayısını
+girdilerden hesaplar. Koşu kökeni ve sayısal örtüşme kaydı eklemek için isteğe
+bağlı `--evidence` dosyasının biçimi [doğrulama belgesinde](../docs/DECODER_DOGRULAMA_DUZELTMELERI.md).
 
 ## Old/full window‑7 akışı
 
@@ -77,7 +80,9 @@ Windows’ta `./decoder/run_all.ps1 -Device cpu` old/full akışını test, eği
 rapor, doğrulama ve paketleme dahil yürütür. `-Stage` ile
 `prepare`, `check`, `fit`, `evaluate`, `report`, `verify` veya `package`
 aşaması seçilebilir. Paket, varsayılan doğrulanmış sonucu
-`data/decoder/deliverables/` altına ZIP olarak yazar.
+`data/decoder/deliverables/` altına ZIP olarak yazar. `package` adımı old/full
+planı, ona ait QA kaydını ve eşleşen hazırlık manifestini gerektirir. Eski QA
+kayıtlarını ilgili koşuyla `verify` adımını çalıştırarak yenileyebilirsiniz.
 
 ## Eski deneylere erişim
 

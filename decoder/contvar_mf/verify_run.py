@@ -2,6 +2,7 @@
 import argparse
 import json
 from collections import Counter, defaultdict
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -29,15 +30,32 @@ def main():
     parser.add_argument("--seed", type=parse_seed, help="Expected seed; otherwise read it from the plan")
     args = parser.parse_args()
     root = args.results
-    summary=json.loads((root / "summary.json").read_text(encoding="utf-8"))
-    plan = json.loads((root / "plan.json").read_text(encoding="utf-8"))
-    assert plan == summary["plan"]
+    plan_path = root / "plan.json"
+    summary_path = root / "summary.json"
+    plan_bytes = plan_path.read_bytes()
+    summary_bytes = summary_path.read_bytes()
+    plan = json.loads(plan_bytes)
+    summary = json.loads(summary_bytes)
+    if plan != summary["plan"]:
+        raise ValueError(f"Result summary disagrees with the pinned plan: {root}")
     seed = plan["settings"]["seed"]
     if args.seed is not None and seed != args.seed:
         raise ValueError(f"Expected seed {args.seed}, found {seed}")
     prepared = args.prepared
-    manifest=verify_preparation(prepared)
+    manifest_path = prepared / "manifest.json"
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha256 = sha256(manifest_bytes).hexdigest()
+    if manifest_sha256 != plan["provenance"]["prepared_manifest_sha256"]:
+        raise ValueError(f"Prepared manifest SHA-256 disagrees with the pinned plan: {manifest_path}")
+    manifest = verify_preparation(prepared)
+    if manifest != json.loads(manifest_bytes):
+        raise ValueError(f"Prepared manifest changed during verification: {manifest_path}")
     is_v5 = manifest["format"] == V5_FORMAT
+    if (plan["format"], manifest["format"]) not in {
+        ("contvar_mf_window7_v5_suite", V5_FORMAT),
+        ("contvar_mf_window7_suite_v1", "contvar_mf_window7_prepared_v1"),
+    }:
+        raise ValueError(f"Preparation format disagrees with the pinned plan: {manifest_path}")
     bundle = None
     if is_v5:
         bundle = V5Bundle(args.v5_bundle or manifest["source_data"])
@@ -47,9 +65,13 @@ def main():
     assert summary.get("seed", seed) == lock.get("seed", seed) == seed
     assert not summary["historical_results_used"] and not summary["test_used_for_selection"]
     assert sha256_file(DECODER_ROOT / "offline_run.py")==plan["provenance"]["offline_runner_sha256"]
-    for name,digest in summary["plan"]["provenance"]["source_code_sha256"].items():
-        assert sha256_file(PACKAGE_ROOT / name)==digest
-        assert sha256_file(root / "code_snapshot" / name)==digest
+    for name, digest in plan["provenance"]["source_code_sha256"].items():
+        snapshot = root / "code_snapshot" / name
+        if sha256_file(snapshot) != digest:
+            raise ValueError(f"Source snapshot disagrees with the pinned plan: {snapshot}")
+        # Verification reads the pinned preparation; it does not run prepare.py again.
+        if name != "prepare.py" and sha256_file(PACKAGE_ROOT / name) != digest:
+            raise ValueError(f"Checkout source disagrees with the pinned plan: {name}")
     checks=[]
     for name,result in summary["models"].items():
         c=result["condition"]
@@ -149,6 +171,13 @@ def main():
         assert saved.prediction.tolist()==[LABELS[i] for i in output["prediction"].cpu().tolist()]
         readbacks.append(name)
         del dataset
+    result = dict(
+        passed=True, seed=seed, checked_models=len(checks), independent_prediction_metrics=True,
+        independent_baseline_metrics=baseline_checks, checkpoint_first_batch_readbacks=readbacks,
+        run_format=plan["format"],
+        plan_sha256=sha256(plan_bytes).hexdigest(), summary_sha256=sha256(summary_bytes).hexdigest(),
+        prepared_manifest_sha256=manifest_sha256,
+    )
     if is_v5:
         runs = pd.read_csv(root / "all_runs.csv")
         pairs = pd.read_csv(root / "common_scope_comparisons.csv")
@@ -158,31 +187,29 @@ def main():
             test = summary["models"][name]["test"]
             assert np.isclose(row.test_macro_f1, test["macro_f1"])
             assert row.combinatorial_rows == test.get("combinatorial", {}).get("n", 0)
-        result = dict(passed=True, seed=seed, checked_models=len(checks), independent_prediction_metrics=True,
-                      independent_baseline_metrics=baseline_checks, checkpoint_first_batch_readbacks=readbacks,
-                      checked_at=utc_now())
-        write_json(root / "final_qa.json", result)
-        print(json.dumps(result, ensure_ascii=False))
-        return
-    reports = args.reports or root / "reports"
-    report=json.loads((reports / "report_provenance.json").read_text(encoding="utf-8"))
-    assert report["summary_sha256"]==sha256_file(root / "summary.json") and not report["historical_results_used"]
-    assert report["report_code_sha256"]==sha256_file(PACKAGE_ROOT / "report.py")
-    tables={"tum_deneyler.csv":48,"window_karsilastirmalari.csv":32,
-            "ortak_test_kapsam_farklari.csv":24,"baselines.csv":12,"veri_ozeti.csv":12,"validation_secimleri.csv":4}
-    for filename,expected_rows in tables.items():
-        table=pd.read_csv(reports / filename)
-        assert len(table)==expected_rows,(filename,len(table))
-    exported=pd.read_csv(reports / "tum_deneyler.csv")
-    assert exported.name.nunique()==48
-    for row in exported.itertuples():
-        expected=summary["models"][row.name]
-        assert np.isclose(row.test_macro_f1,expected["test"]["macro_f1"])
-        assert np.isclose(row.common_macro_f1,expected["test"]["common_test"]["macro_f1"])
-    result=dict(passed=True,checked_models=len(checks),independent_prediction_metrics=True,
-                independent_baseline_metrics=baseline_checks,
-                exported_tables_checked=tables,
-                checkpoint_first_batch_readbacks=readbacks,extra_training_runs=0,checked_at=utc_now())
+    else:
+        reports = args.reports or root / "reports"
+        report = json.loads((reports / "report_provenance.json").read_text(encoding="utf-8"))
+        assert report["summary_sha256"] == result["summary_sha256"] and not report["historical_results_used"]
+        assert report["report_code_sha256"] == sha256_file(PACKAGE_ROOT / "report.py")
+        tables = {"tum_deneyler.csv": 48, "window_karsilastirmalari.csv": 32,
+                  "ortak_test_kapsam_farklari.csv": 24, "baselines.csv": 12,
+                  "veri_ozeti.csv": 12, "validation_secimleri.csv": 4}
+        for filename, expected_rows in tables.items():
+            table = pd.read_csv(reports / filename)
+            assert len(table) == expected_rows, (filename, len(table))
+        exported = pd.read_csv(reports / "tum_deneyler.csv")
+        assert exported.name.nunique() == 48
+        for row in exported.itertuples():
+            expected = summary["models"][row.name]
+            assert np.isclose(row.test_macro_f1, expected["test"]["macro_f1"])
+            assert np.isclose(row.common_macro_f1, expected["test"]["common_test"]["macro_f1"])
+        result.update(exported_tables_checked=tables, extra_training_runs=0)
+    for path, key in ((plan_path, "plan_sha256"), (summary_path, "summary_sha256"),
+                      (manifest_path, "prepared_manifest_sha256")):
+        if sha256_file(path) != result[key]:
+            raise ValueError(f"Verified input changed before QA could be saved: {path}")
+    result["checked_at"] = utc_now()
     write_json(root / "final_qa.json", result)
     print(json.dumps(result,ensure_ascii=False))
 
