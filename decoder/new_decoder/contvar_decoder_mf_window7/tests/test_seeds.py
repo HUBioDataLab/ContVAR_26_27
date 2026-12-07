@@ -15,24 +15,35 @@ from contvar_mf.v5 import V5_FORMAT
 
 
 @pytest.mark.parametrize("seed", [42, 43, 44])
-def test_v5_cli_pins_cpu_plan_in_distinct_output(tmp_path, monkeypatch, seed):
+@pytest.mark.parametrize("positional", [False, True])
+def test_v5_cli_pins_cpu_plan_in_distinct_output(tmp_path, monkeypatch, seed, positional):
     prepared = tmp_path / "prepared"
     prepared.mkdir()
     (prepared / "manifest.json").write_text("{}")
     manifest = dict(format=V5_FORMAT, source_feature_sha256={}, source_cohorts={}, ontology={})
     monkeypatch.setattr(suite, "verify_preparation", lambda path: manifest)
     monkeypatch.setattr(suite, "V5Bundle", lambda path: SimpleNamespace(hashes=lambda: {}))
-    monkeypatch.setattr(sys, "argv", ["suite", "--prepared", str(prepared), "--v5-bundle", str(tmp_path),
-                                      "--device", "cpu", "--seed", str(seed)])
+    argv = ["suite", "--prepared", str(prepared), "--v5-bundle", str(tmp_path),
+            "--device", "cpu", "--seed", str(seed)]
+    output = tmp_path / f"prepared_seed{seed}"
+    if positional:
+        output = tmp_path / f"positional_seed{seed}"
+        argv += ["--esim-positional", "--out", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
     def inspect(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
         assert is_v5 and cohorts == ("mean", "distance")
-        assert args.out == tmp_path / f"prepared_seed{seed}"
+        assert args.out == output
         assert plan["device"] == "cpu"
         assert plan["settings"] == {**suite.SETTINGS, "seed": seed}
         assert suite.SETTINGS["seed"] == 42
-        assert len(plan["conditions"]) == len({c["name"] for c in plan["conditions"]}) == 48
-        assert all(sum(c["cohort"] == e and c["family"] == f for c in plan["conditions"]) == 12
+        expected_per_group = 1 if positional else 12
+        assert len(plan["conditions"]) == len({c["name"] for c in plan["conditions"]}) == 4 * expected_per_group
+        assert all(sum(c["cohort"] == e and c["family"] == f for c in plan["conditions"]) == expected_per_group
                    for e in cohorts for f in ("easy", "hard"))
+        if positional:
+            assert plan["format"] == suite.POSITIONAL_SUITE_FORMAT
+            assert all((c["window_mode"], c["head"], c["pair_mode"]) == ("esim_positional", "multiclass", "joint")
+                       for c in plan["conditions"])
     observed = []
     def capture(*args):
         inspect(*args)

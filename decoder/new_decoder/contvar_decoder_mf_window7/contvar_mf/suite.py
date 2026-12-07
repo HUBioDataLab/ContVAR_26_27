@@ -1,4 +1,4 @@
-"""Run the approved 48 fits, lock validation selections, then evaluate tests."""
+"""Fit the decoder suite or the V5 positional ESIM comparison."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,15 @@ from .v5 import ENCODERS, V5_FORMAT, V5Bundle, V5FeatureStore
 SETTINGS = dict(seed=42, epochs=20, patience=5, batch_size=128, lr=3e-4,
                 weight_decay=1e-4, width=128, attention_heads=4, dropout=.1,
                 gradient_clip=5., class_balancing=False, reverse_penalty=False)
+POSITIONAL_SUITE_FORMAT = "contvar_mf_window7_v5_esim_positional"
+
+
+def positional_conditions():
+    references = [c for c in run_conditions(ENCODERS)
+                  if c["window_mode"] == "esim" and c["head"] == "multiclass"]
+    return [dict(c, number=i, window_mode="esim_positional",
+                 name=f"{c['cohort']}/{c['family']}/esim_positional_multiclass_joint")
+            for i, c in enumerate(references, 1)]
 
 
 def parse_seed(value):
@@ -139,7 +148,8 @@ def paired_common_comparison(models, output, cohorts=("old", "full")):
         by_config[(c["cohort"], c["family"], c["window_mode"], c["head"], c["pair_mode"])] = result
     left_source, right_source = cohorts
     for family in ("easy", "hard"):
-        for c in run_conditions(cohorts):
+        for result in models.values():
+            c = result["condition"]
             if c["cohort"] != left_source or c["family"] != family:
                 continue
             left = by_config[(left_source, family, c["window_mode"], c["head"], c["pair_mode"])]
@@ -188,10 +198,14 @@ def main():
     parser.add_argument("--v5-bundle", type=Path, help="Directory with the V5 ZIPs and the two corrected window H5s")
     parser.add_argument("--seed", type=parse_seed, default=SETTINGS["seed"])
     parser.add_argument("--out", type=Path, help="Defaults to a seed-specific directory")
+    parser.add_argument("--esim-positional", action="store_true",
+                        help="Fit only the four V5 joint/multiclass positional ESIM conditions")
     parser.add_argument("--phase", choices=("all", "fit", "evaluate"), default="all")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if args.esim_positional and (args.v5_bundle is None or args.out is None):
+        parser.error("--esim-positional requires --v5-bundle and a separate --out")
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
     torch.set_num_threads(4)
@@ -220,6 +234,8 @@ def main():
     plan = dict(format="contvar_mf_window7_v5_suite" if is_v5 else "contvar_mf_window7_suite_v1",
                 settings=settings, device=args.device, conditions=run_conditions(cohorts), provenance=provenance,
                 test_used_for_selection=False, historical_results_used=False)
+    if args.esim_positional:
+        plan.update(format=POSITIONAL_SUITE_FORMAT, conditions=positional_conditions())
     check_output_directory(args.out, plan, args.resume)
     with output_lock(args.out):
         check_output_directory(args.out, plan, args.resume)
@@ -260,7 +276,7 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
             datasets = {split: PairDataset(folder / f"{condition['family']}_{split}.tsv",
                                            store, condition["window_mode"]) for split in ("train", "val")}
             fitted[name] = fit(condition, datasets, torch.device(args.device), destination,
-                               settings, provenance, args.resume)
+                               settings, provenance, args.resume, total=total)
             del datasets
             write_json(args.out / "training_progress.json", dict(seed=seed, completed=len(fitted), total=total, models=fitted))
         del store

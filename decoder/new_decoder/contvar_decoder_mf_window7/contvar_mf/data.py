@@ -8,7 +8,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .go_embeddings import GOEmbeddingTable
-from .util import DATA_ROOT, LABELS
+from .util import DATA_ROOT, LABELS, PAIR_WINDOW_MODES
 
 
 class FeatureStore:
@@ -61,7 +61,7 @@ class PairDataset(Dataset):
             wi = self.indices[f"{side}_window"][index]
             if self.window_mode == "mean":
                 result[side]["window"] = self.store.window_means[wi]
-            elif self.window_mode in ("pair_mean", "esim"):
+            elif self.window_mode in PAIR_WINDOW_MODES:
                 result[f"{side}_window"] = self.store.window_tokens[wi]
                 result[f"{side}_mask"] = self.store.window_masks[wi]
         return result

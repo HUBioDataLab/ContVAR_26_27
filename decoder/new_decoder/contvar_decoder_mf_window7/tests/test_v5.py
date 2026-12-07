@@ -8,7 +8,8 @@ from contvar_mf.data import PairDataset
 from contvar_mf.v5 import FEATURE_KEYS, select_rows
 
 
-def test_v5_preserves_combination_and_all_explicit_feature_keys():
+@pytest.mark.parametrize("window_mode", ["esim", "esim_positional"])
+def test_v5_preserves_combination_and_all_explicit_feature_keys(window_mode):
     keys = {column: f"repaired_{column}" for column in FEATURE_KEYS}
     combo = dict(sample_id="hard:test:0", family="hard", split="test", protein_id="P1", snp="A1G",
                  mutations="A1G;C2D", n_mutations="2", variant_key="P1_A1G;C2D", matched_go_id="GO:0000001",
@@ -36,9 +37,10 @@ def test_v5_preserves_combination_and_all_explicit_feature_keys():
         window_tokens=torch.stack([torch.zeros(7, 1280), torch.ones(7, 1280)]),
         window_masks=torch.ones(2, 7, dtype=torch.bool),
     )
-    sample = PairDataset(None, store, "esim", frame)[0]
+    sample = PairDataset(None, store, window_mode, frame)[0]
     assert sample["wt_window"].eq(0).all()
     assert sample["var_window"].eq(1).all()
+    assert sample["wt_mask"].shape == sample["var_mask"].shape == (7,)
     store.allow_combinatorial = False
     with pytest.raises(ValueError, match="Combinatorial records"):
         PairDataset(None, store, "esim", frame)

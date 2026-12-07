@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .util import LABELS
+from .util import LABELS, PAIR_WINDOW_MODES
 
 
 def masked_mean(window, mask):
@@ -49,11 +49,11 @@ class PairedGODecoder(nn.Module):
                  dropout=.1, window_size=7):
         super().__init__()
         if (head not in ("parallel", "multiclass") or pair_mode not in ("joint", "score_difference")
-                or window_mode not in ("none", "mean", "pair_mean", "esim")
+                or window_mode not in ("none", "mean", *PAIR_WINDOW_MODES)
                 or width < 1 or heads < 1 or width % heads or input_dim < 1 or go_dim < 1
                 or not 0 <= dropout < 1 or window_size != 7):
             raise ValueError("Invalid decoder configuration")
-        if window_mode in ("pair_mean", "esim") and pair_mode != "joint":
+        if window_mode in PAIR_WINDOW_MODES and pair_mode != "joint":
             raise ValueError("Pair-window readers are joint-only in this protocol")
         self.spec = dict(input_dim=input_dim, go_dim=go_dim, width=width, heads=heads,
                          head=head, pair_mode=pair_mode, window_mode=window_mode,
@@ -66,7 +66,7 @@ class PairedGODecoder(nn.Module):
         nn.init.normal_(self.types, std=.02)
         self.go_adapter = nn.Sequential(nn.LayerNorm(go_dim), nn.Linear(go_dim, width), nn.GELU())
         self.shared_reader = GOReader(width, heads)
-        pair_branch = window_mode in ("pair_mean", "esim")
+        pair_branch = window_mode in PAIR_WINDOW_MODES
         if pair_branch:
             self.window_adapter = nn.Sequential(nn.LayerNorm(input_dim), nn.Linear(input_dim, width), nn.GELU())
             self.comparison = nn.Sequential(nn.Linear(4 * width, width), nn.GELU(),
@@ -87,6 +87,10 @@ class PairedGODecoder(nn.Module):
             else:
                 self.neutral_bias = nn.Parameter(torch.tensor(1.))
                 self.raw_neutral_slope = nn.Parameter(torch.tensor(0.))
+        if window_mode == "esim_positional":
+            # Rows correspond to offsets -3 through +3. Zero initialization
+            # keeps the same starting logits and RNG state as plain ESIM.
+            self.position_embeddings = nn.Parameter(torch.zeros(window_size, width))
 
     def compare_window(self, wt_window, var_window, wt_mask, var_mask, query):
         expected = (len(query), self.spec["window_size"], self.spec["input_dim"])
@@ -108,6 +112,8 @@ class PairedGODecoder(nn.Module):
         else:
             w, v = self.window_adapter(w), self.window_adapter(v)
         tokens = self.comparison(torch.cat([w, v, v - w, w * v], dim=-1))
+        if self.window_mode == "esim_positional":
+            tokens = tokens + self.position_embeddings.to(dtype=tokens.dtype).unsqueeze(0)
         # ESIM tokens go directly to GO attention: no post-comparison mean.
         pair, weights = self.local_reader(query, tokens, valid)
         return pair, weights
@@ -129,7 +135,7 @@ class PairedGODecoder(nn.Module):
         hv, av = self.shared_reader(query, torch.stack(v_tokens, 1), available)
         attention, side_scores = {"wt": aw, "var": av}, None
         if self.pair_mode == "joint":
-            if self.window_mode in ("pair_mean", "esim"):
+            if self.window_mode in PAIR_WINDOW_MODES:
                 pair, attention["pair"] = self.compare_window(wt_window, var_window, wt_mask, var_mask, query)
                 fused = torch.cat([hw, hv, pair, query], dim=-1)
             else:

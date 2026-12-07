@@ -98,7 +98,7 @@ def atomic_torch_save(value, path):
     temporary.replace(path)
 
 
-def fit(condition, datasets, device, destination, settings, provenance, resume=False):
+def fit(condition, datasets, device, destination, settings, provenance, resume=False, *, total=48):
     seed = settings["seed"]
     destination.mkdir(parents=True, exist_ok=True)
     config_path = destination / "config.json"
@@ -179,7 +179,7 @@ def fit(condition, datasets, device, destination, settings, provenance, resume=F
             optimizer=optimizer.state_dict(), epoch=epoch, best=best, stale=stale,
             torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state_all() if str(device).startswith("cuda") else [],
             loader_rng=generator.get_state(), elapsed_seconds=elapsed_before + time.monotonic() - started), destination / "last.pt")
-        print(f"RUN {condition['number']:02d}/48 {condition['name']} epoch={epoch} "
+        print(f"RUN {condition['number']:02d}/{total} {condition['name']} epoch={epoch} "
               f"loss={history[-1]['train_loss']:.4f} val_F1={validation['macro_f1']:.4f} "
               f"elapsed={elapsed_before+time.monotonic()-started:.1f}s", flush=True)
     model, checkpoint = load_decoder(destination / "best.pt", device)

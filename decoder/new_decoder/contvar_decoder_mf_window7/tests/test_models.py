@@ -83,6 +83,71 @@ def test_padding_values_cannot_change_predictions(mode):
         assert torch.equal(after["attention"]["pair"][:, :2], torch.zeros(4, 2))
 
 
+def test_positional_esim_matches_plain_at_initialization_and_keeps_positions_fixed():
+    batch = add_windows(inputs())
+    permutation = [5, 0, 6, 3, 1, 4, 2]  # keep the required mutation center
+    permuted = {**batch, **{key: batch[key][:, permutation]
+                         for key in ("wt_window", "var_window", "wt_mask", "var_mask")}}
+    spec = dict(input_dim=8, go_dim=5, width=128, heads=4)
+    torch.manual_seed(42)
+    plain = PairedGODecoder(**spec, window_mode="esim").eval()
+    rng = torch.get_rng_state()
+    torch.manual_seed(42)
+    positional = PairedGODecoder(**spec, window_mode="esim_positional").eval()
+    assert torch.equal(rng, torch.get_rng_state())
+    assert set(positional.state_dict()) - set(plain.state_dict()) == {"position_embeddings"}
+    for key, value in plain.state_dict().items():
+        assert torch.equal(value, positional.state_dict()[key])
+    assert positional.position_embeddings.shape == (7, 128)
+    assert (sum(p.numel() for p in positional.parameters())
+            - sum(p.numel() for p in plain.parameters())) == 896
+
+    with torch.no_grad():
+        initial = plain(**batch)
+        shuffled = plain(**permuted)
+        torch.testing.assert_close(initial["logits"], shuffled["logits"], atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(shuffled["attention"]["pair"], initial["attention"]["pair"][:, permutation])
+        assert torch.equal(initial["logits"], positional(**batch)["logits"])
+
+    optimizer = torch.optim.AdamW(positional.parameters(), lr=3e-4, weight_decay=1e-4)
+    positional.train()
+    output = positional(**batch)
+    classification_loss(output, torch.tensor([0, 1, 2, 0]), "multiclass").backward()
+    gradient = positional.position_embeddings.grad
+    assert torch.isfinite(gradient).all()
+    assert gradient.abs().sum(dim=1).gt(0).all()
+    optimizer.step()
+    assert positional.position_embeddings.detach().abs().sum(dim=1).gt(0).all()
+    positional.eval()
+    with torch.no_grad():
+        original = positional(**batch)
+        shuffled = positional(**permuted)
+    assert original["logits"].shape == (4, 3)
+    assert original["attention"]["pair"].shape == (4, 7)
+    assert (original["logits"] - shuffled["logits"]).abs().max() > 1e-5
+
+
+def test_positional_esim_masks_invalid_windows_and_position_vectors():
+    model = PairedGODecoder(input_dim=8, go_dim=5, width=8, heads=2,
+                            window_mode="esim_positional").eval()
+    batch = add_windows(inputs())
+    batch["wt_mask"][:, 0] = False
+    batch["var_mask"][:, 6] = False
+    with torch.no_grad():
+        original = model(**batch)
+        batch["wt_window"][:, 0] = float("nan")
+        batch["var_window"][:, 6] = float("inf")
+        batch["var_window"][:, 0] *= 20
+        batch["wt_window"][:, 6] *= 20
+        model.position_embeddings[[0, 6]] = 1e3
+        changed = model(**batch)
+    assert torch.equal(changed["logits"], original["logits"])
+    assert torch.count_nonzero(changed["attention"]["pair"][:, [0, 6]]) == 0
+    loss = classification_loss(model(**batch), torch.tensor([0, 1, 2, 0]), "multiclass")
+    loss.backward()
+    assert torch.count_nonzero(model.position_embeddings.grad[[0, 6]]) == 0
+
+
 def test_esim_attention_is_go_conditioned():
     model = PairedGODecoder(input_dim=8, go_dim=5, width=8, heads=2, window_mode="esim").eval()
     batch = add_windows(inputs())
@@ -110,9 +175,10 @@ def test_crop_and_masked_mean_include_exactly_center_seven():
     assert masked_mean(crop, mask).item() == 17.5
 
 
-def test_no_joint_pair_branch_in_pure_score_difference():
+@pytest.mark.parametrize("mode", ["esim", "esim_positional"])
+def test_no_joint_pair_branch_in_pure_score_difference(mode):
     with pytest.raises(ValueError):
-        PairedGODecoder(pair_mode="score_difference", window_mode="esim")
+        PairedGODecoder(pair_mode="score_difference", window_mode=mode)
 
 
 def test_only_approved_48_conditions():

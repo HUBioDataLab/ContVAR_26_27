@@ -9,6 +9,7 @@ from pathlib import Path
 WORKSPACE = Path(__file__).resolve().parent.parent
 DATA_ROOT = WORKSPACE.parent / "New_Decoder_Data_with_local_Context"
 LABELS = ("LOF", "GOF", "NEUTRAL")
+PAIR_WINDOW_MODES = ("pair_mean", "esim", "esim_positional")
 
 
 def sha256_file(path):

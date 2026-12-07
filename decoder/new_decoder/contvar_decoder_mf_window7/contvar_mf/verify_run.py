@@ -1,4 +1,4 @@
-"""Independently check the completed 48-run result package and checkpoint readback."""
+"""Independently check completed results and checkpoint readback."""
 import argparse
 import json
 from collections import Counter, defaultdict
@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 
 from .data import FeatureStore, PairDataset, model_inputs
 from .model import load_decoder
-from .suite import parse_seed, verify_preparation
+from .suite import POSITIONAL_SUITE_FORMAT, parse_seed, positional_conditions, verify_preparation
 from .train import seed_everything
 from .util import LABELS, WORKSPACE, sha256_file, utc_now, write_json
 from .v5 import V5_FORMAT, V5Bundle, V5FeatureStore
@@ -40,7 +40,11 @@ def main():
         bundle = V5Bundle(args.v5_bundle or manifest["source_data"])
         assert bundle.hashes() == manifest["source_feature_sha256"]
     lock=json.loads((root / "selection_before_test.json").read_text(encoding="utf-8"))
-    assert len(summary["models"])==summary["distinct_training_runs"]==48
+    expected_runs = 48
+    if plan["format"] == POSITIONAL_SUITE_FORMAT:
+        assert is_v5 and plan["conditions"] == positional_conditions()
+        expected_runs = len(plan["conditions"])
+    assert len(summary["models"]) == summary["distinct_training_runs"] == expected_runs
     assert summary.get("seed", seed) == lock.get("seed", seed) == seed
     assert not summary["historical_results_used"] and not summary["test_used_for_selection"]
     assert sha256_file(WORKSPACE / "offline_run.py")==summary["plan"]["provenance"]["offline_runner_sha256"]
@@ -149,7 +153,7 @@ def main():
     if is_v5:
         runs = pd.read_csv(root / "all_runs.csv")
         pairs = pd.read_csv(root / "common_scope_comparisons.csv")
-        assert len(runs) == 48 and len(pairs) == 24
+        assert len(runs) == expected_runs and len(pairs) == expected_runs // 2
         for row in runs.itertuples(index=False):
             name = f"{row.encoder}/{row.family}/{row.window_mode}_{row.head}_{row.pair_mode}"
             test = summary["models"][name]["test"]
