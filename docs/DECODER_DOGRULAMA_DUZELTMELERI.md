@@ -2,8 +2,9 @@
 
 Bu belge, `decoder-redundant-file-adjustments` dalındaki `2993dc5` commit'ine
 gelen dört bulguyu, `61fb898` sonrasında bulunan iki ZIP sorununu,
-`4807532` incelemesinde doğrulanan üç dosya bütünlüğü sorununu ve
-`fa54f5f` incelemesindeki iki takip bulgusunu açıklar.
+`4807532` incelemesinde doğrulanan üç dosya bütünlüğü sorununu,
+`fa54f5f` incelemesindeki iki takip bulgusunu ve `db13883` sonrasındaki
+eski V5 seed 42 uyumluluk düzeltmesini açıklar.
 V5 sonucunu old/full olarak paketleme sorunu, taşıma sırasında ortak
 `final_qa.json` yoluyla ortaya çıktı.
 Manifest, ontoloji ve üç seed raporu bulguları `c0b1ec0` tabanında da vardı.
@@ -196,6 +197,22 @@ Verilen bir kanıtın hash’i uyuşmazsa çıktı üretimi başlamadan hata dö
 - Ekipteki gerçek seed 42, 43 ve 44 V5 arşivlerine bu Windows
   checkout'unda erişilemedi. Yedi CSV eşleşmesi sentetik arşivlerde
   doğrulandı.
+
+### `db13883` sonrası eski V5 snapshot uyumluluğu
+
+`parse_seed` eklenmeden önce üretilen V5 arşivlerinde `refresh_v5_qa`,
+`verify_run.py` dosyasını yüklerken `ImportError` veriyordu. `parse_seed`
+artık `verify_run.main()` içinde `--seed` argümanı için yükleniyor.
+Arşiv yenilemesi eski snapshot ile `verify_results()` çağrısına ulaşabiliyor.
+
+- `parse_seed` içermeyen sentetik snapshot ile regresyon testi düzeltme
+  öncesinde `ImportError` verdi. Düzeltme sonrasında yenileme hazırlık
+  manifestinin SHA-256 kontrolüne ulaştı. Değiştirilen manifest reddedildi
+  ve önceki `final_qa.json` birebir korundu.
+- `verify_run --help` çıktısında `--seed` seçeneği doğrulandı.
+  Windows'ta 89 decoder testi geçti.
+- Gerçek seed 42 arşivi bu checkout'ta bulunmadığı için yerel kontrol
+  sentetik snapshot ile yapıldı.
 
 İncelemede özellikle eski bir koşunun doğru manifestle yeniden
 doğrulanmasını, QA hash’lerinin ZIP’e girecek kayıtlarla eşleşmesini ve

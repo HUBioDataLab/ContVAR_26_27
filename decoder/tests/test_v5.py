@@ -47,18 +47,23 @@ def test_v5_preserves_combination_and_all_explicit_feature_keys():
         PairDataset(None, store, "esim", frame)
 
 
-@pytest.mark.parametrize(("changed", "error"), [
-    ("offline_run.py", "Source SHA-256 disagrees.*offline_run.py"),
-    ("model.py", "Source SHA-256 disagrees.*model.py"),
-    ("manifest.json", "Prepared manifest SHA-256 disagrees"),
+@pytest.mark.parametrize(("changed", "error", "legacy_suite"), [
+    ("offline_run.py", "Source SHA-256 disagrees.*offline_run.py", False),
+    ("model.py", "Source SHA-256 disagrees.*model.py", False),
+    ("manifest.json", "Prepared manifest SHA-256 disagrees", False),
+    pytest.param("manifest.json", "Prepared manifest SHA-256 disagrees", True,
+                 id="legacy-suite-without-parse-seed"),
 ])
-def test_refresh_v5_qa_retains_legacy_record_on_verification_failure(tmp_path, changed, error):
+def test_refresh_v5_qa_retains_legacy_record_on_verification_failure(tmp_path, changed, error, legacy_suite):
     results = tmp_path / "run"
     snapshot = results / "code_snapshot"
     snapshot.mkdir(parents=True)
     hashes = {}
     for name in refresh_v5_qa.V5_SNAPSHOT_FILES:
         content = (PACKAGE_ROOT / name).read_bytes()
+        if legacy_suite and name == "suite.py":
+            content = (b"def verify_preparation(prepared):\n"
+                       b"    raise AssertionError('Expected the manifest hash check first')\n")
         (snapshot / name).write_bytes(content)
         hashes[name] = sha256(content).hexdigest()
     runner = tmp_path / "offline_run.py"

@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader
 from .data import FeatureStore, PairDataset, model_inputs
 from .model import load_decoder
 from .qa_records import BASELINES_FILE, MODEL_QA_FILES, source_hashes, write_qa_record
-from .suite import parse_seed, verify_preparation
+from .suite import verify_preparation
 from .train import seed_everything
 from .util import LABELS, sha256_file, utc_now
 from .v5 import V5_FORMAT, V5Bundle, V5FeatureStore
@@ -261,6 +261,7 @@ def verify_results(args, *, plan_bytes=None):
 
 
 def main():
+    from .suite import parse_seed
     from .util import DEFAULT_RESULTS, PREPARED_ROOT
 
     parser = argparse.ArgumentParser(description=__doc__)
