@@ -64,11 +64,37 @@ def report_inputs(tmp_path, monkeypatch):
     summary_hashes = {}
     for seed, run in make_runs().items():
         folder = tmp_path / f"seed{seed}"
+        plan = run["plan"]
+        plan.update(format="contvar_mf_window7_v5_suite", device="cpu", conditions=report.V5_CONDITIONS,
+                    test_used_for_selection=False)
+        run["test_used_for_selection"] = False
+        models = run["models"]
+        checkpoints, selected = {}, {}
+        for condition in report.V5_CONDITIONS:
+            name = condition["name"]
+            model = models[name]
+            model["condition"] = condition
+            checkpoint = folder / name / "best.pt"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(f"{seed}/{name}".encode("utf-8"))
+            score = model["validation"]["macro_f1"]
+            checkpoints[name] = dict(best_epoch=model["best_epoch"], validation_macro_f1=score,
+                                     checkpoint_sha256=sha256_file(checkpoint))
+            group = f"{condition['cohort']}/{condition['family']}"
+            earlier = selected.setdefault(group, name)
+            if score > models[earlier]["validation"]["macro_f1"]:
+                selected[group] = name
+        run["best_by_validation"] = selected
+        write_json(folder / "plan.json", plan)
+        write_json(folder / "selection_before_test.json",
+                   dict(seed=seed, checkpoints=checkpoints, best_by_validation=selected, test_used_for_selection=False))
+        write_json(folder / "baselines.json", {})
         summary = folder / "summary.json"
         write_json(summary, run)
         summary_hashes[str(seed)] = sha256_file(summary)
+        write_json(folder / "final_qa.json",
+                   dict(seed=seed, passed=True, checked_models=48, summary_sha256=summary_hashes[str(seed)]))
         argv += [f"--seed{seed}", str(folder)]
-    monkeypatch.setattr(report, "read_run", lambda path, seed: (report.read_json(path / "summary.json"), {}))
     monkeypatch.setattr(sys, "argv", argv)
     return output, summary_hashes
 
@@ -86,6 +112,28 @@ def test_three_seed_report_counts_inputs_without_assuming_reuse_or_overlap(repor
     assert "önceki çalışmadan alındı" not in text
     assert "DENETIM_V5_SEED42.md" not in text
     assert "sayısal girdisi train ile eşleşti" not in text
+
+
+@pytest.mark.parametrize("changed", ["test_score", "missing_qa_hash"])
+def test_three_seed_report_requires_the_qa_verified_summary(report_inputs, changed):
+    output, _ = report_inputs
+    report.main()
+    previous = (output / "three_seed_results.json").read_bytes()
+    seed = output.parent / "seed43"
+    qa_path = seed / "final_qa.json"
+    if changed == "test_score":
+        summary_path = seed / "summary.json"
+        summary = json.loads(summary_path.read_bytes())
+        next(iter(summary["models"].values()))["test"]["macro_f1"] = 0.99
+        write_json(summary_path, summary)
+    else:
+        qa = json.loads(qa_path.read_bytes())
+        del qa["summary_sha256"]
+        write_json(qa_path, qa)
+
+    with pytest.raises(ValueError, match=r"QA summary SHA-256 missing or mismatched for seed 43: .*summary\.json"):
+        report.main()
+    assert (output / "three_seed_results.json").read_bytes() == previous
 
 
 @pytest.mark.parametrize(("seed42_origin", "new_runs"), [("new", 144), ("reused", 96)])

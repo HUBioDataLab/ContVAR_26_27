@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from hashlib import sha256
 from pathlib import Path
 from statistics import mean, stdev
 
@@ -33,10 +34,16 @@ def read_json(path):
 
 
 def read_run(path, seed):
-    summary = read_json(path / "summary.json")
+    summary_path = path / "summary.json"
+    summary_bytes = summary_path.read_bytes()
+    summary_hash = sha256(summary_bytes).hexdigest()
+    qa = read_json(path / "final_qa.json")
+    if qa.get("summary_sha256") != summary_hash:
+        raise ValueError(f"QA summary SHA-256 missing or mismatched for seed {seed}: {summary_path}. "
+                         "Rerun verify_run with the source files and preparation pinned by the plan.")
+    summary = json.loads(summary_bytes)
     plan = read_json(path / "plan.json")
     lock = read_json(path / "selection_before_test.json")
-    qa = read_json(path / "final_qa.json")
     if (summary["plan"] != plan or plan["settings"]["seed"] != seed or plan["device"] != "cpu"
             or plan["format"] != "contvar_mf_window7_v5_suite" or plan["conditions"] != V5_CONDITIONS
             or summary.get("seed", seed) != seed or lock.get("seed", seed) != seed
@@ -62,7 +69,7 @@ def read_run(path, seed):
             expected_selected[group] = name
     if summary["best_by_validation"] != expected_selected or lock["best_by_validation"] != expected_selected:
         raise ValueError(f"Validation selections disagree: {path}")
-    return summary, read_json(path / "baselines.json")
+    return summary, read_json(path / "baselines.json"), summary_hash
 
 
 def verify_comparability(runs, baselines):
@@ -345,11 +352,7 @@ def main():
         parser.error("--out must be separate from the input run directories")
     runs, baselines, summary_hashes = {}, {}, {}
     for seed, path in roots.items():
-        summary_path = path / "summary.json"
-        summary_hashes[str(seed)] = sha256_file(summary_path)
-        runs[seed], baselines[seed] = read_run(path, seed)
-        if sha256_file(summary_path) != summary_hashes[str(seed)]:
-            raise ValueError(f"Input summary changed while it was read: {summary_path}")
+        runs[seed], baselines[seed], summary_hashes[str(seed)] = read_run(path, seed)
     verify_comparability(runs, baselines)
     tables = aggregate(runs)
     metadata = report_metadata(runs, summary_hashes, read_json(args.evidence) if args.evidence else {})

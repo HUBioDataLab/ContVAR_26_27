@@ -3,11 +3,12 @@ import argparse
 import json
 import zipfile
 from hashlib import sha256
+from itertools import product
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
 from .contvar_mf.util import (DECODER_ROOT, DEFAULT_RESULTS, ONTOLOGY_PATH, OUTPUT_ROOT,
-                              PACKAGE_ROOT, PREPARED_ROOT, REPO_ROOT)
+                              PACKAGE_ROOT, PREPARED_ROOT, REPO_ROOT, run_conditions)
 
 
 def read_verified_records():
@@ -36,26 +37,63 @@ def read_verified_records():
         raise ValueError(f"QA record does not match this run. Rerun decoder.contvar_mf.verify_run: {qa_path}")
     records = {plan_path: plan_bytes, summary_path: summary_bytes,
                manifest_path: manifest_bytes, qa_path: qa_bytes}
-    return records, qa, json.loads(manifest_bytes)["ontology"]["sha256"]
+    return records, qa, plan, json.loads(manifest_bytes)
+
+
+def verified_run_files(qa, plan, manifest):
+    lock_path = DEFAULT_RESULTS / "selection_before_test.json"
+    lock_bytes = lock_path.read_bytes()
+    lock_hash = sha256(lock_bytes).hexdigest()
+    if qa.get("selection_lock_sha256") != lock_hash:
+        raise ValueError(f"QA record does not match the selection lock. "
+                         f"Rerun decoder.contvar_mf.verify_run: {lock_path}")
+
+    checkpoints = json.loads(lock_bytes)["checkpoints"]
+    names = {condition["name"] for condition in run_conditions()}
+    if {condition["name"] for condition in plan["conditions"]} != names or checkpoints.keys() != names:
+        raise ValueError(f"Incomplete old/full checkpoint inventory: {lock_path}")
+
+    hashes = {lock_path: lock_hash}
+    for name in sorted(names):
+        hashes[DEFAULT_RESULTS / name / "best.pt"] = checkpoints[name]["checkpoint_sha256"]
+    for cohort, family, split in product(("old", "full"), ("easy", "hard"), ("train", "val", "test")):
+        key = f"{cohort}/{family}/{split}"
+        digest = manifest["tables"].get(key, {}).get("sha256")
+        if not digest:
+            raise ValueError(f"Prepared manifest is missing a required table hash: {key}")
+        hashes[PREPARED_ROOT / cohort / f"{family}_{split}.tsv"] = digest
+    return hashes
 
 
 def verified_report_files(qa, destination):
     artifacts = qa.get("report_artifacts")
     if not artifacts or not artifacts.get("sha256"):
         raise ValueError("QA record has no report hashes. Rerun decoder.contvar_mf.verify_run.")
-    directory = DEFAULT_RESULTS / artifacts["directory"]
-    if not directory.is_dir():
-        # Restored packages place the same verified report tree at the default location.
-        directory = destination
-
-    entries = {}
+    directory = (DEFAULT_RESULTS / artifacts["directory"]).resolve()
+    hashes = {}
     for name, digest in artifacts["sha256"].items():
         relative = PurePosixPath(name)
         if (not relative.parts or relative.is_absolute() or relative.as_posix() != name
                 or ".." in relative.parts or "\\" in name or ":" in name):
             raise ValueError(f"Invalid verified report path: {name}")
-        entries[destination / relative] = (directory / relative, digest)
-    return entries
+        hashes[relative] = digest
+
+    # Restored packages place verified reports at the default location.
+    source = directory if any((directory / name).is_file() for name in hashes) else destination
+    return directory, {destination / name: (source / name, digest) for name, digest in hashes.items()}
+
+
+def run_output_files(plan):
+    # A report directory can coincide with result folders. Keep the suite's own outputs there.
+    paths = {DEFAULT_RESULTS / name for name in
+             ("baselines.json", "common_scope_comparisons.csv", "training_progress.json")}
+    paths.update(DEFAULT_RESULTS / "code_snapshot" / name for name in plan["provenance"]["source_code_sha256"])
+    for condition in plan["conditions"]:
+        folder = DEFAULT_RESULTS / condition["name"]
+        paths.update(folder / name for name in ("config.json", "history.json", "fit_results.json", "results.json",
+                                               "val_predictions.tsv", "test_predictions.tsv",
+                                               "common_test_predictions.tsv"))
+    return paths
 
 
 def read_ontology_source(ontology, ontology_sha256):
@@ -70,17 +108,25 @@ def read_ontology_source(ontology, ontology_sha256):
 
 
 def write_verified_file(archive, destination, source, expected_sha256):
-    content = source.read_bytes()
-    if sha256(content).hexdigest() != expected_sha256:
+    member = zipfile.ZipInfo.from_file(source, destination.relative_to(REPO_ROOT).as_posix())
+    member.compress_type = archive.compression
+    digest = sha256()
+    with source.open("rb") as stream, archive.open(member, "w") as entry:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+            entry.write(chunk)
+    if digest.hexdigest() != expected_sha256:
         raise ValueError(f"File SHA-256 disagrees with the verified run: {source}")
-    archive.writestr(destination.relative_to(REPO_ROOT).as_posix(), content)
 
 
 def main(ontology=None):
-    records, qa, ontology_sha256 = read_verified_records()
+    records, qa, plan, manifest = read_verified_records()
+    ontology_sha256 = manifest["ontology"]["sha256"]
+    verified = {path: (path, digest) for path, digest in verified_run_files(qa, plan, manifest).items()}
     report_destination = DEFAULT_RESULTS / "reports"
-    reports = verified_report_files(qa, report_destination)
-    report_sources = {source for source, _ in reports.values()}
+    report_directory, reports = verified_report_files(qa, report_destination)
+    verified.update(reports)
+    run_files = run_output_files(plan)
     ontology = Path(ontology) if ontology is not None else ONTOLOGY_PATH
     ontology_source = read_ontology_source(ontology, ontology_sha256)
     folders = (PACKAGE_ROOT, DECODER_ROOT / "tests", DECODER_ROOT / "ontology",
@@ -92,9 +138,10 @@ def main(ontology=None):
         for path in sorted(folder.rglob("*")):
             if not path.is_file() or {"__pycache__", ".pytest_cache"}.intersection(path.parts):
                 continue
-            if path.is_relative_to(report_destination) or path in report_sources:
+            if path.is_relative_to(report_destination) or (
+                    path.is_relative_to(report_directory) and path not in run_files):
                 continue
-            if path in records or path.suffix in {".h5", ".partial"} or path.name == "last.pt":
+            if path in records or path in verified or path.suffix in {".h5", ".partial"} or path.name == "last.pt":
                 continue
             included.append(path)
 
@@ -104,7 +151,7 @@ def main(ontology=None):
         temporary = Path(stream.name)
     try:
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-            for destination, (source, digest) in reports.items():
+            for destination, (source, digest) in verified.items():
                 write_verified_file(z, destination, source, digest)
             write_verified_file(z, ONTOLOGY_PATH, ontology, ontology_sha256)
             source_name = ONTOLOGY_PATH.with_suffix(".source.json").relative_to(REPO_ROOT).as_posix()
@@ -119,7 +166,7 @@ def main(ontology=None):
     finally:
         temporary.unlink(missing_ok=True)
     print(json.dumps(dict(archive=str(archive), bytes=archive.stat().st_size,
-                          files=len(included) + len(reports) + 2),
+                      files=len(included) + len(verified) + 2),
                      ensure_ascii=False))
 
 

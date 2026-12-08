@@ -1,13 +1,14 @@
 """Reject records from a different prepared dataset or packaging run."""
 import json
 import sys
+from itertools import product
 from zipfile import ZipFile
 
 import pytest
 
 from decoder import package_run
 from decoder.contvar_mf import prepare, verify_run
-from decoder.contvar_mf.util import sha256_file, write_json
+from decoder.contvar_mf.util import run_conditions, sha256_file, write_json
 
 
 def test_verify_run_rejects_a_different_manifest_without_replacing_qa(tmp_path, monkeypatch):
@@ -30,7 +31,8 @@ def test_verify_run_rejects_a_different_manifest_without_replacing_qa(tmp_path, 
     assert qa_path.read_bytes() == previous_qa
 
 
-def test_qa_records_checked_tables_and_generated_report_files(tmp_path):
+@pytest.fixture
+def old_full_report(tmp_path):
     results = tmp_path / "results"
     reports = results / "review"
     summary = {"models": {f"model{i}": {"test": {"macro_f1": 0.5, "common_test": {"macro_f1": 0.4}}}
@@ -45,15 +47,30 @@ def test_qa_records_checked_tables_and_generated_report_files(tmp_path):
                         ("baselines.csv", 12), ("veri_ozeti.csv", 12), ("validation_secimleri.csv", 4)):
         (reports / name).write_text("row\n" + "1\n" * count, encoding="utf-8")
     (reports / "figures").mkdir()
-    for name in ("ContVAR_MF_Window7_Rapor.pdf", "figures/overview.png", "figures/stale.png"):
+    for name in ("ContVAR_MF_Window7_Rapor.pdf", "SONUCLAR.html", "SONUCLAR.md", "filtre_dokumu.csv",
+                 "figures/overview.png", "figures/overview.svg", "figures/stale.png"):
         (reports / name).write_text(name, encoding="utf-8")
+    return results, reports, summary
 
+
+def test_qa_records_checked_tables_and_generated_report_files(old_full_report):
+    results, reports, summary = old_full_report
     artifacts = verify_run.verify_old_full_reports(results, reports, summary, "summary")["report_artifacts"]
     assert artifacts["directory"] == "review"
     assert artifacts["sha256"]["tum_deneyler.csv"] == sha256_file(reports / "tum_deneyler.csv")
     assert artifacts["sha256"]["ContVAR_MF_Window7_Rapor.pdf"] == sha256_file(reports / "ContVAR_MF_Window7_Rapor.pdf")
     assert "figures/overview.png" in artifacts["sha256"]
+    assert "figures/overview.svg" in artifacts["sha256"]
     assert "figures/stale.png" not in artifacts["sha256"]
+
+
+@pytest.mark.parametrize("missing", ["ContVAR_MF_Window7_Rapor.pdf", "figures/overview.png", "figures/overview.svg"])
+def test_qa_rejects_incomplete_reports(old_full_report, missing):
+    results, reports, summary = old_full_report
+    path = reports / missing
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match=path.name):
+        verify_run.verify_old_full_reports(results, reports, summary, "summary")
 
 
 @pytest.fixture
@@ -87,21 +104,40 @@ def write_package_records(results, prepared, run_format="contvar_mf_window7_suit
     summary = results / "summary.json"
     qa = results / "final_qa.json"
     ontology = ontology if ontology is not None else package_run.ONTOLOGY_PATH
-    write_json(manifest, {"ontology": {"sha256": sha256_file(ontology)}})
-    plan = dict(format=run_format, provenance={"prepared_manifest_sha256": sha256_file(manifest)})
+    tables = {}
+    for cohort, family, split in product(("old", "full"), ("easy", "hard"), ("train", "val", "test")):
+        table = prepared / cohort / f"{family}_{split}.tsv"
+        table.parent.mkdir(parents=True, exist_ok=True)
+        table.write_text("sample_id\tlabel\nsample1\tGOF\n", encoding="utf-8")
+        tables[f"{cohort}/{family}/{split}"] = {"sha256": sha256_file(table)}
+    write_json(manifest, {"ontology": {"sha256": sha256_file(ontology)}, "tables": tables})
+    conditions = run_conditions()
+    plan = dict(format=run_format, conditions=conditions,
+                provenance={"prepared_manifest_sha256": sha256_file(manifest), "source_code_sha256": {}})
     write_json(plan_path, plan)
     write_json(summary, {"plan": plan})
+    checkpoints = {}
+    for condition in conditions:
+        name = condition["name"]
+        checkpoint = results / name / "best.pt"
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.write_bytes(name.encode("utf-8"))
+        checkpoints[name] = {"checkpoint_sha256": sha256_file(checkpoint)}
+    lock = results / "selection_before_test.json"
+    write_json(lock, {"checkpoints": checkpoints})
     reports = reports if reports is not None else results / "reports"
     write_json(reports / "report_provenance.json", {"summary_sha256": sha256_file(summary)})
     (reports / "figures").mkdir()
-    for name in ("ContVAR_MF_Window7_Rapor.pdf", "tum_deneyler.csv", "figures/overview.png"):
+    report_names = ("ContVAR_MF_Window7_Rapor.pdf", "tum_deneyler.csv", "figures/overview.png")
+    for name in report_names:
         (reports / name).write_text(f"Verified report: {name}", encoding="utf-8")
-    report_hashes = {file.relative_to(reports).as_posix(): sha256_file(file)
-                     for file in reports.rglob("*") if file.is_file()}
+    report_hashes = {name: sha256_file(reports / name) for name in ("report_provenance.json", *report_names)}
     write_json(qa, dict(passed=True, checked_models=48, run_format=run_format,
                         plan_sha256=sha256_file(plan_path), summary_sha256=sha256_file(summary),
                         prepared_manifest_sha256=sha256_file(manifest),
-                        report_artifacts=dict(directory="reports" if reports == results / "reports" else str(reports),
+                        selection_lock_sha256=sha256_file(lock),
+                        report_artifacts=dict(directory=(reports.relative_to(results).as_posix()
+                                                         if reports.is_relative_to(results) else str(reports)),
                                               sha256=report_hashes)))
     return reports
 
@@ -129,29 +165,80 @@ def test_packager_rejects_unbound_records(package_paths, changed):
     assert not archive.exists()
 
 
-@pytest.mark.parametrize("custom_reports", [False, True])
-def test_packager_exports_bound_old_full_records(package_paths, tmp_path, custom_reports):
+@pytest.mark.parametrize("location", ["default", "external", "nested", "shared"])
+def test_packager_exports_bound_old_full_records(package_paths, tmp_path, location):
     results, prepared, archive = package_paths
-    reports = write_package_records(results, prepared, reports=tmp_path / "review" if custom_reports else None)
-    if custom_reports:
+    locations = {"default": results / "reports", "external": tmp_path / "review",
+                 "nested": results / "review", "shared": results}
+    reports = write_package_records(results, prepared, reports=locations[location])
+    if location != "default":
         stale = results / "reports" / "stale.pdf"
         stale.parent.mkdir()
         stale.write_bytes(b"Report from a different run")
-    (reports / "unverified.txt").touch()
+    (reports / "unverified.csv").touch()
+    write_json(results / "baselines.json", {"baseline": "from the run"})
     (prepared / "features_window7.h5").touch()
     package_run.main()
 
     with ZipFile(archive) as z:
         assert z.testzip() is None
-        for name in ("plan.json", "summary.json", "final_qa.json"):
+        for name in ("plan.json", "summary.json", "final_qa.json", "selection_before_test.json", "baselines.json"):
             assert z.read(f"data/decoder/results/seed42/{name}") == (results / name).read_bytes()
+        assert "data/decoder/results/seed42/review/unverified.csv" not in z.namelist()
+        assert "data/decoder/results/seed42/unverified.csv" not in z.namelist()
         assert z.read("data/decoder/prepared/manifest.json") == (prepared / "manifest.json").read_bytes()
         assert "data/decoder/prepared/features_window7.h5" not in z.namelist()
+        for path in (*results.rglob("best.pt"), *prepared.rglob("*.tsv")):
+            assert z.read(path.relative_to(tmp_path).as_posix()) == path.read_bytes()
         prefix = "data/decoder/results/seed42/reports/"
         names = ("report_provenance.json", "ContVAR_MF_Window7_Rapor.pdf", "tum_deneyler.csv", "figures/overview.png")
         assert sorted(name for name in z.namelist() if name.startswith(prefix)) == sorted(prefix + name for name in names)
         for name in names:
             assert z.read(prefix + name) == (reports / name).read_bytes()
+
+
+@pytest.mark.parametrize("artifact", ["checkpoint", "table"])
+@pytest.mark.parametrize("changed", ["modified", "missing"])
+def test_packager_preserves_previous_zip_if_required_input_changed(package_paths, artifact, changed):
+    results, prepared, archive = package_paths
+    write_package_records(results, prepared)
+    package_run.main()
+    original = archive.read_bytes()
+    path = next(results.rglob("best.pt")) if artifact == "checkpoint" else prepared / "old/easy_test.tsv"
+    if changed == "modified":
+        path.write_bytes(path.read_bytes() + b"\n")
+        error = ValueError
+    else:
+        path.unlink()
+        error = FileNotFoundError
+    with pytest.raises(error, match=path.name):
+        package_run.main()
+    assert archive.read_bytes() == original
+    assert list(archive.parent.iterdir()) == [archive]
+
+
+@pytest.mark.parametrize("changed", ["selection_lock", "checkpoint_and_lock", "qa_without_lock_hash"])
+def test_packager_requires_qa_bound_selection_lock(package_paths, changed):
+    results, prepared, archive = package_paths
+    write_package_records(results, prepared)
+    path = results / "selection_before_test.json"
+    if changed == "checkpoint_and_lock":
+        lock = json.loads(path.read_bytes())
+        name = next(iter(lock["checkpoints"]))
+        checkpoint = results / name / "best.pt"
+        checkpoint.write_bytes(b"Replacement checkpoint")
+        lock["checkpoints"][name]["checkpoint_sha256"] = sha256_file(checkpoint)
+        write_json(path, lock)
+    elif changed == "selection_lock":
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        qa_path = results / "final_qa.json"
+        qa = json.loads(qa_path.read_bytes())
+        del qa["selection_lock_sha256"]
+        write_json(qa_path, qa)
+    with pytest.raises(ValueError, match="QA record does not match the selection lock"):
+        package_run.main()
+    assert not archive.exists()
 
 
 @pytest.mark.parametrize("changed", ["modified", "missing"])

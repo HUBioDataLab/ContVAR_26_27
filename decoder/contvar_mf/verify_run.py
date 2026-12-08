@@ -1,6 +1,7 @@
 """Independently check the completed 48-run result package and checkpoint readback."""
 import argparse
 import json
+import re
 from collections import Counter, defaultdict
 from hashlib import sha256
 from io import BytesIO
@@ -41,15 +42,15 @@ def verify_old_full_reports(root, reports, summary, summary_sha256):
         assert np.isclose(row.test_macro_f1, expected["test"]["macro_f1"])
         assert np.isclose(row.common_macro_f1, expected["test"]["common_test"]["macro_f1"])
 
+    figures = provenance.get("figures")
+    if (not isinstance(figures, list) or not figures
+            or any(not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+", name) for name in figures)
+            or len(set(figures)) != len(figures)):
+        raise ValueError(f"Invalid figure list: {reports / 'report_provenance.json'}")
+    required_files = ("ContVAR_MF_Window7_Rapor.pdf", "SONUCLAR.html", "SONUCLAR.md", "filtre_dokumu.csv")
+    figure_files = [f"figures/{name}.{ext}" for name in figures for ext in ("png", "svg")]
     hashes = {name: sha256(content).hexdigest() for name, content in contents.items()}
-    for name in ("ContVAR_MF_Window7_Rapor.pdf", "SONUCLAR.html", "SONUCLAR.md", "filtre_dokumu.csv"):
-        path = reports / name
-        if path.is_file():
-            hashes[name] = sha256_file(path)
-    figures = set(provenance.get("figures", []))
-    for path in sorted((reports / "figures").glob("*")):
-        if path.is_file() and path.stem in figures and path.suffix in (".png", ".svg"):
-            hashes[path.relative_to(reports).as_posix()] = sha256_file(path)
+    hashes.update({name: sha256_file(reports / name) for name in (*required_files, *figure_files)})
     root = root.resolve()
     directory = reports.relative_to(root).as_posix() if reports.is_relative_to(root) else str(reports)
     return dict(exported_tables_checked=tables, extra_training_runs=0,
@@ -96,7 +97,9 @@ def main():
     if is_v5:
         bundle = V5Bundle(args.v5_bundle or manifest["source_data"])
         assert bundle.hashes() == manifest["source_feature_sha256"]
-    lock=json.loads((root / "selection_before_test.json").read_text(encoding="utf-8"))
+    lock_path = root / "selection_before_test.json"
+    lock_bytes = lock_path.read_bytes()
+    lock = json.loads(lock_bytes)
     assert len(summary["models"])==summary["distinct_training_runs"]==48
     assert summary.get("seed", seed) == lock.get("seed", seed) == seed
     assert not summary["historical_results_used"] and not summary["test_used_for_selection"]
@@ -153,7 +156,7 @@ def main():
             assert np.isclose(matthews_corrcoef(y,p),m["mcc"],atol=1e-7)
             assert confusion_matrix(y,p,labels=[0,1,2]).tolist()==m["confusion_matrix"]
         assert int(common.sum())==manifest["common_test"][c["family"]]["rows"]
-        assert (folder / "test_predictions.tsv").stat().st_mtime >= (root / "selection_before_test.json").stat().st_mtime
+        assert (folder / "test_predictions.tsv").stat().st_mtime >= lock_path.stat().st_mtime
         checks.append(name)
     # Independent frequency baselines, using Counters rather than the fitting
     # implementation's pandas groupby/unstack path.
@@ -212,7 +215,7 @@ def main():
         independent_baseline_metrics=baseline_checks, checkpoint_first_batch_readbacks=readbacks,
         run_format=plan["format"],
         plan_sha256=sha256(plan_bytes).hexdigest(), summary_sha256=sha256(summary_bytes).hexdigest(),
-        prepared_manifest_sha256=manifest_sha256,
+        prepared_manifest_sha256=manifest_sha256, selection_lock_sha256=sha256(lock_bytes).hexdigest(),
     )
     if is_v5:
         runs = pd.read_csv(root / "all_runs.csv")
@@ -227,7 +230,7 @@ def main():
         reports = args.reports or root / "reports"
         result.update(verify_old_full_reports(root, reports, summary, result["summary_sha256"]))
     for path, key in ((plan_path, "plan_sha256"), (summary_path, "summary_sha256"),
-                      (manifest_path, "prepared_manifest_sha256")):
+                      (manifest_path, "prepared_manifest_sha256"), (lock_path, "selection_lock_sha256")):
         if sha256_file(path) != result[key]:
             raise ValueError(f"Verified input changed before QA could be saved: {path}")
     result["checked_at"] = utc_now()
