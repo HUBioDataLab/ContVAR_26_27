@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
+from .contvar_mf.qa_records import BASELINES_FILE, MODEL_QA_FILES, source_hashes
 from .contvar_mf.util import (DECODER_ROOT, DEFAULT_RESULTS, ONTOLOGY_PATH, OUTPUT_ROOT,
                               PACKAGE_ROOT, PREPARED_ROOT, REPO_ROOT, run_conditions)
 
@@ -50,12 +51,20 @@ def verified_run_files(qa, plan, manifest):
 
     checkpoints = json.loads(lock_bytes)["checkpoints"]
     names = {condition["name"] for condition in run_conditions()}
-    if {condition["name"] for condition in plan["conditions"]} != names or checkpoints.keys() != names:
+    if (len(plan["conditions"]) != len(names) or {condition["name"] for condition in plan["conditions"]} != names
+            or checkpoints.keys() != names):
         raise ValueError(f"Incomplete old/full checkpoint inventory: {lock_path}")
+
+    expected = {BASELINES_FILE, *(f"{name}/{file}" for name in names for file in MODEL_QA_FILES)}
+    run_hashes = qa.get("run_artifact_sha256")
+    if not isinstance(run_hashes, dict) or run_hashes.keys() != expected:
+        raise ValueError("QA record has an incomplete run artifact inventory. Rerun decoder.contvar_mf.verify_run.")
 
     hashes = {lock_path: lock_hash}
     for name in sorted(names):
         hashes[DEFAULT_RESULTS / name / "best.pt"] = checkpoints[name]["checkpoint_sha256"]
+    hashes.update({DEFAULT_RESULTS / name: run_hashes[name] for name in sorted(expected)})
+    hashes.update({DEFAULT_RESULTS / "code_snapshot" / name: digest for name, digest in source_hashes(plan).items()})
     for cohort, family, split in product(("old", "full"), ("easy", "hard"), ("train", "val", "test")):
         key = f"{cohort}/{family}/{split}"
         digest = manifest["tables"].get(key, {}).get("sha256")
@@ -85,14 +94,11 @@ def verified_report_files(qa, destination):
 
 def run_output_files(plan):
     # A report directory can coincide with result folders. Keep the suite's own outputs there.
-    paths = {DEFAULT_RESULTS / name for name in
-             ("baselines.json", "common_scope_comparisons.csv", "training_progress.json")}
-    paths.update(DEFAULT_RESULTS / "code_snapshot" / name for name in plan["provenance"]["source_code_sha256"])
+    paths = {DEFAULT_RESULTS / name for name in ("common_scope_comparisons.csv", "training_progress.json")}
     for condition in plan["conditions"]:
         folder = DEFAULT_RESULTS / condition["name"]
-        paths.update(folder / name for name in ("config.json", "history.json", "fit_results.json", "results.json",
-                                               "val_predictions.tsv", "test_predictions.tsv",
-                                               "common_test_predictions.tsv"))
+        paths.update(folder / name for name in
+                     ("fit_results.json", "results.json", "val_predictions.tsv", "common_test_predictions.tsv"))
     return paths
 
 

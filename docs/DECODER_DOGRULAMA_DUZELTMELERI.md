@@ -1,8 +1,9 @@
 # ContVAR decoder doğrulama düzeltmeleri
 
 Bu belge, `decoder-redundant-file-adjustments` dalındaki `2993dc5` commit'ine
-gelen dört bulguyu, `61fb898` sonrasında bulunan iki ZIP sorununu ve
-`4807532` incelemesinde doğrulanan üç dosya bütünlüğü sorununu açıklar.
+gelen dört bulguyu, `61fb898` sonrasında bulunan iki ZIP sorununu,
+`4807532` incelemesinde doğrulanan üç dosya bütünlüğü sorununu ve
+`fa54f5f` incelemesindeki iki takip bulgusunu açıklar.
 V5 sonucunu old/full olarak paketleme sorunu, taşıma sırasında ortak
 `final_qa.json` yoluyla ortaya çıktı.
 Manifest, ontoloji ve üç seed raporu bulguları `c0b1ec0` tabanında da vardı.
@@ -26,19 +27,27 @@ Manifest, ontoloji ve üç seed raporu bulguları `c0b1ec0` tabanında da vardı
 | Üç seed raporu, QA'dan sonra `summary.json` içinde değişen test skorunu kullanabiliyordu. | `three_seed_report.py` her seed için özet dosyasını bir kez okur. Bu baytların SHA-256 değeri QA'daki `summary_sha256` ile eşleştiğinde, rapor aynı baytları metrikler ve girdi hash'i için kullanır. Alan eksikse veya hash uyuşmazsa komut seed'i ve dosyayı bildirir. Hata rapor çıktıları yazılmadan önce döner. |
 | PDF veya grafik eksikken QA geçebiliyordu. Koşu dizini altındaki özel rapor klasöründen QA dışı bir CSV de ZIP'e girebiliyordu. | Old/full QA, yedi CSV'yi, rapor kökenini, PDF/HTML/Markdown dosyalarını ve `report_provenance.json` içinde listelenen figürlerin PNG ve SVG kopyalarını zorunlu tutar. Paketleyici özel rapor dizininden QA'da hash'i bulunan raporları ZIP'in standart `reports/` yoluna alır. Raporlar koşu diziniyle aynı yerdeyse suite'in checkpoint, tahmin, baseline ve kaynak snapshot dosyaları kendi yollarında paketlenir. |
 
+## `fa54f5f` incelemesinden sonraki düzeltmeler
+
+| Bulgu | Uygulama ve beklenen davranış |
+|---|---|
+| QA sonrasında silinen tahmin dosyası veya değiştirilen baseline ve kaynak snapshot dosyaları sağlam ZIP'in üzerine yazılmasına yol açabiliyordu. | `verify_run.py` her model için `test_predictions.tsv`, `config.json` ve `history.json` dosyalarının ve ortak `baselines.json` kaydının hash'lerini doğruladığı baytlardan hesaplar. QA, bu 145 kaydı `run_artifact_sha256` alanına yazar. Paketleyici bu listenin tamamını ve planda sabitlenen `code_snapshot/` dosyalarını zorunlu tutar. ZIP'e yazılan baytlar kayıtlı değerlerle eşleşmelidir. Bir girdi eksikse veya hash uyuşmazsa geçici ZIP temizlenir ve önceki ZIP korunur. |
+| Eski V5 QA kaydı `summary_sha256` alanını taşımadığı için üç seed raporu duruyordu. | `refresh_v5_qa` planla eşleşen snapshot dosyalarını ve tarihsel çalıştırıcının baytlarını kontrol eder. Güncel doğrulama kontrollerini arşivin kendi model ve veri koduyla çalıştırır. Geçerli sonuçta yeni `final_qa.json` atomik olarak yazılır. Hata durumunda önceki QA korunur. `three_seed_report` doğrulanmış özet hash'ini zorunlu tutar. |
+
 ## QA kaydını ve ZIP’i yenileme
 
 Başarılı `verify_run`, koşunun dizinindeki `final_qa.json` dosyasına
 `run_format`, `plan_sha256`, `summary_sha256`,
-`prepared_manifest_sha256` ve `selection_lock_sha256` alanlarını yazar. Old/full doğrulamasında
+`prepared_manifest_sha256`, `selection_lock_sha256` ve `run_artifact_sha256`
+alanlarını yazar. Old/full doğrulamasında
 `report_artifacts` kaydı, kontrol edilen tabloları, rapor kökenini ve
 üretilmiş PDF, HTML, Markdown ve figür dosyalarını paketlemeye bağlar.
 Hatalı bir doğrulama çağrısı daha
 önce yazılmış QA kaydını değiştirmez. Paketleyici, kaydın kapsamını güncel
 girdilerin hash’leriyle yeniden kontrol eder.
 
-Önceki old/full QA dosyasında `selection_lock_sha256` veya `report_artifacts`
-bulunmuyorsa ilgili koşunun gerçek `--results` ve `--prepared` dizinleriyle
+Önceki old/full QA dosyasında `selection_lock_sha256`, `run_artifact_sha256`
+veya `report_artifacts` bulunmuyorsa ilgili koşunun gerçek `--results` ve `--prepared` dizinleriyle
 `verify_run` komutunu yeniden çalıştırın. Eksik bir rapor varsa önce
 `report` komutuyla ilgili koşudan raporları üretin. Ardından varsayılan old/full koşusu için
 `python -m decoder.package_run` çalıştırılabilir. Komut, sonuçları
@@ -65,20 +74,27 @@ embedding dosyalarını `--data` ile verin ve `--out` ile yeni bir hazırlık
 dizini seçin. Paketteki ontoloji ve kaynak kaydı varsayılan konumlarından
 okunur.
 
-Önceki V5 planları `prepare.py` kaynak hash’ini de kaydeder. Doğrulayıcı bu
-dosyanın o koşuya ait `code_snapshot/` kopyasını doğrular. Ardından koşunun
-sabitlenmiş manifestini okur. Doğrulamada kullanılan diğer kaynakların hem
-snapshot hem mevcut checkout hash’leri kontrol edilir. `suite --resume` için
-koşunun orijinal kaynak planıyla eşleşen checkout gerekir.
+Güncel `verify_run`, planın kaynak hash'lerini koşunun snapshot'ı ve
+checkout ile karşılaştırır. `prepare.py` için koşunun snapshot'ını ve
+hazırlanmış manifestini doğrular. `suite --resume` için koşunun orijinal
+kaynak planıyla eşleşen checkout gerekir.
 
 ## Üç seed raporuna köken ve denetim bilgisi ekleme
 
 Raporu oluşturmak için her seed'in `final_qa.json` dosyasında o özetin
-`summary_sha256` değeri bulunmalı. Bu alanı içermeyen eski V5 kayıtları, koşuya
-ait hazırlık manifesti, V5 bundle ve planla bayt düzeyinde eşleşen kaynaklarla
-hash alanını yazan doğrulayıcıda tekrar doğrulanmalı. `offline_run.py` için
-planın beklediği SHA-256 değeri `provenance.offline_runner_sha256` alanında.
-Aynı dosyanın LF ve CRLF kopyaları farklı SHA-256 değerleri verir.
+`summary_sha256` değeri bulunmalı. Bu alanı içermeyen V5 arşivinin çalışma
+kopyasında `python -m decoder.contvar_mf.refresh_v5_qa` komutunu kullanın.
+`--results` arşivdeki koşu dizinini, `--prepared` sabitlenmiş hazırlık
+dizinini, `--v5-bundle` orijinal encoder girdilerini, `--offline-runner`
+tarihsel çalıştırıcı dosyasını gösterir. Seed 42, 43 ve 44 için komut
+örnekleri [decoder README'sinde](../decoder/README.md#arşivlenmiş-v5-qa-kaydını-yenileme).
+
+Yenileme, planın SHA-256 değerleriyle eşleşen `code_snapshot/` dosyalarını
+geçici bir paketten yükler ve sonuç doğrulamasını CPU'da yapar. Tarihsel
+`offline_run.py` dosyasının görevi `provenance.offline_runner_sha256`
+değerini doğrulamaktır. LF ve CRLF kopyaları farklı SHA-256 değerleri verir.
+Geçerli arşivde yeni eğitim gerekmez ve doğrulanan özetin hash'i yeni QA
+kaydına eklenir.
 
 Varsayılan komut üç girdi özetindeki koşuları sayar. Hangi koşuların bu
 karşılaştırma için yeni olduğunu ve sayısal örtüşme denetimi sonuçlarını
@@ -161,6 +177,25 @@ Verilen bir kanıtın hash’i uyuşmazsa çıktı üretimi başlamadan hata dö
   varsayılan, dışarıdaki ve koşu dizini içindeki rapor konumları sınandı.
 - Son kontroller sentetik girdilerle yapıldı. Gerçek V5 seed 42 arşivi ve
   Mac üzerindeki çalışma için ekibin kendi kaynak ve veri kopyaları gerekir.
+
+### `fa54f5f` sonrası doğrulama
+
+- Windows'ta 88 decoder testi geçti. Test komutu `python -m pytest decoder/tests -q`.
+- Birer epoch'luk 48 sentetik old/full koşusunun QA ve ZIP akışı tamamlandı.
+  ZIP'teki 145 koşu dosyası, altı kaynak snapshot'ı ve 59 rapor dosyası kayıtlı
+  hash'lerle eşleşti. Test tahmini, baseline, model snapshot'ı, config ve
+  history ayrı ayrı kaldırıldı ve değiştirildi. On denemenin tamamında
+  paketleme hata verdi, önceki ZIP birebir korundu ve geçici ZIP temizlendi.
+- `c0b1ec0` kaynaklarıyla üretilen 42, 43 ve 44 numaralı üç sentetik V5
+  arşivindeki 144 koşu yeniden doğrulandı. `refresh_v5_qa` her eski QA
+  kaydını yeniledi. Raporun yedi CSV'si aynı girdilerle `c0b1ec0` kodunun
+  ürettiği CSV'lerle birebir eşleşti.
+- QA yenilendikten sonra seed 42'nin test Macro-F1 değeri değiştirildi.
+  Yenileme değişikliği reddetti ve önceki QA korundu. Rapor da değişen
+  özeti reddetti ve önceki rapor dosyaları birebir korundu.
+- Ekipteki gerçek seed 42, 43 ve 44 V5 arşivlerine bu Windows
+  checkout'unda erişilemedi. Yedi CSV eşleşmesi sentetik arşivlerde
+  doğrulandı.
 
 İncelemede özellikle eski bir koşunun doğru manifestle yeniden
 doğrulanmasını, QA hash’lerinin ZIP’e girecek kayıtlarla eşleşmesini ve

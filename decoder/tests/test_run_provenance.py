@@ -1,6 +1,7 @@
 """Reject records from a different prepared dataset or packaging run."""
 import json
 import sys
+from hashlib import sha256
 from itertools import product
 from zipfile import ZipFile
 
@@ -8,6 +9,7 @@ import pytest
 
 from decoder import package_run
 from decoder.contvar_mf import prepare, verify_run
+from decoder.contvar_mf.qa_records import BASELINES_FILE, MODEL_QA_FILES
 from decoder.contvar_mf.util import run_conditions, sha256_file, write_json
 
 
@@ -112,17 +114,30 @@ def write_package_records(results, prepared, run_format="contvar_mf_window7_suit
         tables[f"{cohort}/{family}/{split}"] = {"sha256": sha256_file(table)}
     write_json(manifest, {"ontology": {"sha256": sha256_file(ontology)}, "tables": tables})
     conditions = run_conditions()
+    snapshot = results / "code_snapshot"
+    snapshot.mkdir(parents=True)
+    source_hashes = {}
+    for name in ("model.py", "suite.py"):
+        (snapshot / name).write_text(f"# Archived {name}\n", encoding="utf-8")
+        source_hashes[name] = sha256_file(snapshot / name)
     plan = dict(format=run_format, conditions=conditions,
-                provenance={"prepared_manifest_sha256": sha256_file(manifest), "source_code_sha256": {}})
+                provenance={"prepared_manifest_sha256": sha256_file(manifest), "source_code_sha256": source_hashes})
     write_json(plan_path, plan)
     write_json(summary, {"plan": plan})
     checkpoints = {}
+    write_json(results / BASELINES_FILE, {"baseline": "from the run"})
+    run_hashes = {BASELINES_FILE: sha256_file(results / BASELINES_FILE)}
     for condition in conditions:
         name = condition["name"]
-        checkpoint = results / name / "best.pt"
-        checkpoint.parent.mkdir(parents=True)
+        folder = results / name
+        folder.mkdir(parents=True)
+        checkpoint = folder / "best.pt"
         checkpoint.write_bytes(name.encode("utf-8"))
         checkpoints[name] = {"checkpoint_sha256": sha256_file(checkpoint)}
+        write_json(folder / "config.json", {"condition": condition})
+        write_json(folder / "history.json", [{"epoch": 1}])
+        (folder / "test_predictions.tsv").write_text("sample_id\tprediction\nsample1\tGOF\n", encoding="utf-8")
+        run_hashes.update({f"{name}/{file}": sha256_file(folder / file) for file in MODEL_QA_FILES})
     lock = results / "selection_before_test.json"
     write_json(lock, {"checkpoints": checkpoints})
     reports = reports if reports is not None else results / "reports"
@@ -136,6 +151,7 @@ def write_package_records(results, prepared, run_format="contvar_mf_window7_suit
                         plan_sha256=sha256_file(plan_path), summary_sha256=sha256_file(summary),
                         prepared_manifest_sha256=sha256_file(manifest),
                         selection_lock_sha256=sha256_file(lock),
+                        run_artifact_sha256=run_hashes,
                         report_artifacts=dict(directory=(reports.relative_to(results).as_posix()
                                                          if reports.is_relative_to(results) else str(reports)),
                                               sha256=report_hashes)))
@@ -176,7 +192,6 @@ def test_packager_exports_bound_old_full_records(package_paths, tmp_path, locati
         stale.parent.mkdir()
         stale.write_bytes(b"Report from a different run")
     (reports / "unverified.csv").touch()
-    write_json(results / "baselines.json", {"baseline": "from the run"})
     (prepared / "features_window7.h5").touch()
     package_run.main()
 
@@ -190,21 +205,33 @@ def test_packager_exports_bound_old_full_records(package_paths, tmp_path, locati
         assert "data/decoder/prepared/features_window7.h5" not in z.namelist()
         for path in (*results.rglob("best.pt"), *prepared.rglob("*.tsv")):
             assert z.read(path.relative_to(tmp_path).as_posix()) == path.read_bytes()
-        prefix = "data/decoder/results/seed42/reports/"
+        qa = json.loads((results / "final_qa.json").read_bytes())
+        plan = json.loads((results / "plan.json").read_bytes())
+        prefix = "data/decoder/results/seed42/"
+        for name, digest in qa["run_artifact_sha256"].items():
+            assert sha256(z.read(f"{prefix}{name}")).hexdigest() == digest
+        for name, digest in plan["provenance"]["source_code_sha256"].items():
+            assert sha256(z.read(f"{prefix}code_snapshot/{name}")).hexdigest() == digest
+        assert len(z.namelist()) == len(set(z.namelist()))
+        prefix += "reports/"
         names = ("report_provenance.json", "ContVAR_MF_Window7_Rapor.pdf", "tum_deneyler.csv", "figures/overview.png")
         assert sorted(name for name in z.namelist() if name.startswith(prefix)) == sorted(prefix + name for name in names)
         for name in names:
             assert z.read(prefix + name) == (reports / name).read_bytes()
 
 
-@pytest.mark.parametrize("artifact", ["checkpoint", "table"])
+@pytest.mark.parametrize("artifact", ["checkpoint", "table", "test_predictions.tsv", "baselines.json",
+                                    "code_snapshot/model.py", "config.json", "history.json"])
 @pytest.mark.parametrize("changed", ["modified", "missing"])
 def test_packager_preserves_previous_zip_if_required_input_changed(package_paths, artifact, changed):
     results, prepared, archive = package_paths
     write_package_records(results, prepared)
     package_run.main()
     original = archive.read_bytes()
-    path = next(results.rglob("best.pt")) if artifact == "checkpoint" else prepared / "old/easy_test.tsv"
+    folder = results / run_conditions()[0]["name"]
+    paths = {"checkpoint": folder / "best.pt", "table": prepared / "old/easy_test.tsv",
+             BASELINES_FILE: results / BASELINES_FILE, "code_snapshot/model.py": results / "code_snapshot/model.py"}
+    path = paths.get(artifact, folder / artifact)
     if changed == "modified":
         path.write_bytes(path.read_bytes() + b"\n")
         error = ValueError
@@ -215,6 +242,23 @@ def test_packager_preserves_previous_zip_if_required_input_changed(package_paths
         package_run.main()
     assert archive.read_bytes() == original
     assert list(archive.parent.iterdir()) == [archive]
+
+
+@pytest.mark.parametrize("incomplete", ["missing_field", "missing_prediction"])
+def test_packager_requires_complete_run_artifact_hashes(package_paths, incomplete):
+    results, prepared, archive = package_paths
+    write_package_records(results, prepared)
+    qa_path = results / "final_qa.json"
+    qa = json.loads(qa_path.read_bytes())
+    if incomplete == "missing_field":
+        del qa["run_artifact_sha256"]
+    else:
+        del qa["run_artifact_sha256"][f"{run_conditions()[0]['name']}/test_predictions.tsv"]
+    write_json(qa_path, qa)
+
+    with pytest.raises(ValueError, match="incomplete run artifact inventory"):
+        package_run.main()
+    assert not archive.exists()
 
 
 @pytest.mark.parametrize("changed", ["selection_lock", "checkpoint_and_lock", "qa_without_lock_hash"])

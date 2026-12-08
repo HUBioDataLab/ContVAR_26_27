@@ -15,11 +15,15 @@ from torch.utils.data import DataLoader
 
 from .data import FeatureStore, PairDataset, model_inputs
 from .model import load_decoder
+from .qa_records import BASELINES_FILE, MODEL_QA_FILES, source_hashes, write_qa_record
 from .suite import parse_seed, verify_preparation
 from .train import seed_everything
-from .util import (DECODER_ROOT, DEFAULT_RESULTS, LABELS, PACKAGE_ROOT, PREPARED_ROOT,
-                   sha256_file, utc_now, write_json)
+from .util import LABELS, sha256_file, utc_now
 from .v5 import V5_FORMAT, V5Bundle, V5FeatureStore
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+DECODER_ROOT = PACKAGE_ROOT.parent
 
 
 def verify_old_full_reports(root, reports, summary, summary_sha256):
@@ -57,19 +61,14 @@ def verify_old_full_reports(root, reports, summary, summary_sha256):
                 report_artifacts=dict(directory=directory, sha256=hashes))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
-    parser.add_argument("--prepared", type=Path, default=PREPARED_ROOT)
-    parser.add_argument("--data", type=Path, help="Override the old/full source directory in the manifest")
-    parser.add_argument("--reports", type=Path, help="Old/full report directory, defaults to --results/reports")
-    parser.add_argument("--v5-bundle", type=Path)
-    parser.add_argument("--seed", type=parse_seed, help="Expected seed; otherwise read it from the plan")
-    args = parser.parse_args()
+def verify_results(args, *, plan_bytes=None):
+    if not __debug__:
+        raise RuntimeError("Run QA with Python assertions enabled.")
     root = args.results
     plan_path = root / "plan.json"
     summary_path = root / "summary.json"
-    plan_bytes = plan_path.read_bytes()
+    if plan_bytes is None:
+        plan_bytes = plan_path.read_bytes()
     summary_bytes = summary_path.read_bytes()
     plan = json.loads(plan_bytes)
     summary = json.loads(summary_bytes)
@@ -100,11 +99,17 @@ def main():
     lock_path = root / "selection_before_test.json"
     lock_bytes = lock_path.read_bytes()
     lock = json.loads(lock_bytes)
-    assert len(summary["models"])==summary["distinct_training_runs"]==48
+    conditions = {condition["name"]: condition for condition in plan["conditions"]}
+    if (len(plan["conditions"]) != 48 or len(conditions) != summary["distinct_training_runs"]
+            or len(conditions) != 48 or summary["models"].keys() != conditions.keys()
+            or lock["checkpoints"].keys() != conditions.keys()):
+        raise ValueError(f"Incomplete or mismatched 48-model run inventory: {root}")
     assert summary.get("seed", seed) == lock.get("seed", seed) == seed
     assert not summary["historical_results_used"] and not summary["test_used_for_selection"]
-    assert sha256_file(DECODER_ROOT / "offline_run.py")==plan["provenance"]["offline_runner_sha256"]
-    for name, digest in plan["provenance"]["source_code_sha256"].items():
+    runner = DECODER_ROOT / "offline_run.py"
+    if sha256_file(runner) != plan["provenance"]["offline_runner_sha256"]:
+        raise ValueError(f"Offline runner disagrees with the pinned plan: {runner}")
+    for name, digest in source_hashes(plan).items():
         snapshot = root / "code_snapshot" / name
         if sha256_file(snapshot) != digest:
             raise ValueError(f"Source snapshot disagrees with the pinned plan: {snapshot}")
@@ -112,21 +117,25 @@ def main():
         if name != "prepare.py" and sha256_file(PACKAGE_ROOT / name) != digest:
             raise ValueError(f"Checkout source disagrees with the pinned plan: {name}")
     checks=[]
+    run_hashes = {}
     for name,result in summary["models"].items():
         c=result["condition"]
+        if c != conditions[name]:
+            raise ValueError(f"Model condition disagrees with the pinned plan: {name}")
         folder=root / name
-        config=json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        contents = {file: (folder / file).read_bytes() for file in MODEL_QA_FILES}
+        config = json.loads(contents["config.json"])
         assert config["encoder_frozen"] and config["anc2vec_frozen"]
         assert config["classification_only"] and not config["reverse_penalty"]
         assert config["settings"] == plan["settings"]
         assert config.get("seed", seed) == result.get("seed", seed) == seed
-        history=json.loads((folder / "history.json").read_text(encoding="utf-8"))
+        history = json.loads(contents["history.json"])
         best=max(history,key=lambda r:r["validation"]["macro_f1"])
         assert best["epoch"]==result["best_epoch"] and len(history)==result["epochs_run"]<=20
         assert np.isclose(best["validation"]["macro_f1"],result["validation"]["macro_f1"])
         assert sha256_file(folder / "best.pt")==lock["checkpoints"][name]["checkpoint_sha256"]
         expected=pd.read_csv(prepared / ("v5" if is_v5 else c["cohort"]) / f"{c['family']}_test.tsv",sep="\t",keep_default_na=False,low_memory=False)
-        pred=pd.read_csv(folder / "test_predictions.tsv",sep="\t",keep_default_na=False,low_memory=False)
+        pred = pd.read_csv(BytesIO(contents["test_predictions.tsv"]), sep="\t", keep_default_na=False, low_memory=False)
         assert pred.sample_id.tolist()==expected.sample_id.tolist()
         assert pred.label.tolist()==expected.label.tolist()
         assert pred.label_idx.tolist()==expected.label_idx.tolist()
@@ -157,12 +166,19 @@ def main():
             assert confusion_matrix(y,p,labels=[0,1,2]).tolist()==m["confusion_matrix"]
         assert int(common.sum())==manifest["common_test"][c["family"]]["rows"]
         assert (folder / "test_predictions.tsv").stat().st_mtime >= lock_path.stat().st_mtime
+        run_hashes.update({f"{name}/{file}": sha256(content).hexdigest() for file, content in contents.items()})
         checks.append(name)
     # Independent frequency baselines, using Counters rather than the fitting
     # implementation's pandas groupby/unstack path.
-    stored_baselines=json.loads((root / "baselines.json").read_text(encoding="utf-8"))
+    baseline_bytes = (root / BASELINES_FILE).read_bytes()
+    stored_baselines = json.loads(baseline_bytes)
+    groups = {f"{condition['cohort']}/{condition['family']}" for condition in conditions.values()}
+    if stored_baselines.keys() != groups:
+        raise ValueError(f"Incomplete baseline groups: {root / BASELINES_FILE}")
     baseline_checks=0
     for key,rules in stored_baselines.items():
+        if rules.keys() != {"majority", "go_majority", "protein_go_majority"}:
+            raise ValueError(f"Incomplete baseline rules for {key}: {root / BASELINES_FILE}")
         cohort,family=key.split("/")
         folder = prepared / ("v5" if is_v5 else cohort)
         train=pd.read_csv(folder / f"{family}_train.tsv",sep="\t",keep_default_na=False,low_memory=False)
@@ -185,6 +201,7 @@ def main():
                 assert np.isclose(f1_score(y,p,labels=[0,1,2],average="macro",zero_division=0),result[domain]["macro_f1"])
                 assert confusion_matrix(y,p,labels=[0,1,2]).tolist()==result[domain]["confusion_matrix"]
                 baseline_checks+=1
+    run_hashes[BASELINES_FILE] = sha256(baseline_bytes).hexdigest()
     # Check actual persisted weights against exported scores on a first batch,
     # for each validation-selected model. This adds no training run.
     torch.set_num_threads(4)
@@ -205,7 +222,12 @@ def main():
         assert checkpoint["settings"] == plan["settings"]
         assert checkpoint.get("seed", seed) == seed
         with torch.no_grad(): output=model(**model_inputs(batch,device))
-        saved=pd.read_csv(root / name / "test_predictions.tsv",sep="\t",keep_default_na=False,low_memory=False).iloc[:len(batch["label"])]
+        prediction_name = f"{name}/test_predictions.tsv"
+        saved_bytes = (root / prediction_name).read_bytes()
+        if sha256(saved_bytes).hexdigest() != run_hashes[prediction_name]:
+            raise ValueError(f"Test predictions changed during verification: {root / prediction_name}")
+        saved = pd.read_csv(BytesIO(saved_bytes), sep="\t", keep_default_na=False,
+                            low_memory=False).iloc[:len(batch["label"])]
         np.testing.assert_allclose(output["scores"].cpu().numpy(),saved[[f"score_{s.lower()}" for s in LABELS]].to_numpy(),atol=2e-6,rtol=2e-6)
         assert saved.prediction.tolist()==[LABELS[i] for i in output["prediction"].cpu().tolist()]
         readbacks.append(name)
@@ -216,6 +238,7 @@ def main():
         run_format=plan["format"],
         plan_sha256=sha256(plan_bytes).hexdigest(), summary_sha256=sha256(summary_bytes).hexdigest(),
         prepared_manifest_sha256=manifest_sha256, selection_lock_sha256=sha256(lock_bytes).hexdigest(),
+        run_artifact_sha256=run_hashes,
     )
     if is_v5:
         runs = pd.read_csv(root / "all_runs.csv")
@@ -234,8 +257,23 @@ def main():
         if sha256_file(path) != result[key]:
             raise ValueError(f"Verified input changed before QA could be saved: {path}")
     result["checked_at"] = utc_now()
-    write_json(root / "final_qa.json", result)
-    print(json.dumps(result,ensure_ascii=False))
+    return result
+
+
+def main():
+    from .util import DEFAULT_RESULTS, PREPARED_ROOT
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--results", type=Path, default=DEFAULT_RESULTS)
+    parser.add_argument("--prepared", type=Path, default=PREPARED_ROOT)
+    parser.add_argument("--data", type=Path, help="Override the old/full source directory in the manifest")
+    parser.add_argument("--reports", type=Path, help="Old/full report directory, defaults to --results/reports")
+    parser.add_argument("--v5-bundle", type=Path)
+    parser.add_argument("--seed", type=parse_seed, help="Expected seed; otherwise read it from the plan")
+    args = parser.parse_args()
+    result = verify_results(args)
+    write_qa_record(args.results / "final_qa.json", result)
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__=="__main__":

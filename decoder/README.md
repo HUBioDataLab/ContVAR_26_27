@@ -56,6 +56,30 @@ koşuları gerekir. Yukarıdaki dizin adlarıyla
 girdilerden hesaplar. Koşu kökeni ve sayısal örtüşme kaydı eklemek için isteğe
 bağlı `--evidence` dosyasının biçimi [doğrulama belgesinde](../docs/DECODER_DOGRULAMA_DUZELTMELERI.md).
 
+### Arşivlenmiş V5 QA kaydını yenileme
+
+Eski `final_qa.json` dosyasında `summary_sha256` alanı eksikse her seed'in
+arşiv kopyasında `refresh_v5_qa` çalıştırın. Kendi `plan.json` ve
+`code_snapshot/` dosyalarını taşıyan koşu dizinini, planın sabitlediği
+hazırlık dizinini, orijinal V5 bundle'ı ve eşleşen `offline_run.py` dosyasını verin.
+
+```text
+python -m decoder.contvar_mf.refresh_v5_qa --results arsiv/seed42 --prepared arsiv/prepared --v5-bundle arsiv/v5_bundle --offline-runner arsiv/kaynak/offline_run.py
+```
+
+Komut CPU'da arşivin doğrulanmış kaynak snapshot'larıyla mevcut
+tahminleri ve checkpoint'leri denetler. `offline_run.py` dosyası
+planın beklediği SHA-256 değerini doğrulamak için okunur. Komut tamamlanmış
+eğitimlerin çıktılarıyla çalışır ve bütün kontroller geçerse `final_qa.json`
+kaydını yeniler.
+
+Seed 43 ve 44 için de ilgili koşu dizinleriyle komutu çalıştırın. Ardından
+yenilenen kayıtlarla raporu üretin.
+
+```text
+python -m decoder.contvar_mf.three_seed_report --seed42 arsiv/seed42 --seed43 arsiv/seed43 --seed44 arsiv/seed44 --out arsiv/three_seed_report
+```
+
 ## Old/full window‑7 akışı
 
 Varsayılan kaynak `data/New_Decoder_Data_with_local_Context/` altında
@@ -83,6 +107,10 @@ aşaması seçilebilir. Paket, varsayılan doğrulanmış sonucu
 `data/decoder/deliverables/` altına ZIP olarak yazar. `package` adımı old/full
 planı, ona ait QA kaydını ve eşleşen hazırlık manifestini gerektirir. Eski QA
 kayıtlarını ilgili koşuyla `verify` adımını çalıştırarak yenileyebilirsiniz.
+Paketleyici 48 checkpoint'i, test tahminlerini, config ve history kayıtlarını,
+baseline dosyasını, hazırlık tablolarını, kaynak snapshot'larını ve raporları
+ZIP'e yazarken kayıtlı hash'lerle eşleştirir. Bir girdi eksikse veya
+değişmişse önceki ZIP korunur.
 Özel rapor dizini kullanıldıysa `verify_run --reports` ile kaydedilen dosyalar
 ZIP’in `reports/` bölümüne girer. Hazırlıkta başka konumdan bir ontoloji
 kullanıldıysa `python -m decoder.package_run --ontology <yol>` ile onun
@@ -99,8 +127,9 @@ JSON dosyasını seçebilirsiniz. Ayrıntılar
 
 `git show 1819ebf:decoder/new_decoder/contvar_decoder_mf_window7/README.md`
 ilk old/full çalışmasının komutlarını gösterir. Önceki bir koşunun
-doğrulaması veya `--resume` işlemi için o koşunun kaynak hash’leriyle
+`--resume` işlemi için o koşunun kaynak hash’leriyle
 eşleşen checkout, orijinal veri ve koşu çıktıları birlikte gerekir.
+V5 arşivlerinin QA kaydı yukarıdaki `refresh_v5_qa` komutuyla yenilenebilir.
 Yeni checkout ile yeni bir sonuç dizini kullanın.
 
 [İnceleme devri](../docs/DECODER_REFAKTOR_INCELEME.md) dosya değişikliklerinin
