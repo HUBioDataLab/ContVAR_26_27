@@ -1,0 +1,8 @@
+# Use the existing contvar environment on Anzu; these are runtime requirements.
+torch>=2.1
+numpy
+pandas
+h5py
+scikit-learn
+fair-esm
+wandb

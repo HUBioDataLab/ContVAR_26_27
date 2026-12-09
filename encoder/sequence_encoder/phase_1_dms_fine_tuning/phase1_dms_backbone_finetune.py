@@ -1,22 +1,16 @@
 """
-Phase1 DMS backbone fine-tuning.
-
-Amaç:
-  Phase0 GO-pretrained ESM backbone'u yükleyip DMS triplet/local losses ile
-  gerçekten backbone seviyesinde fine-tune etmek.
-
-Kurgu:
-  - son N layer trainable (default: 8)
-  - global head: WT / positive / negative pooled embedding üstünde triplet loss
-  - local head: mutasyon pozisyonundaki WT ve mutant residue embedding'leri üstünde
-    contrastive-style local loss
+Phase 1 DMS backbone fine-tuning with 3 multi-scale heads:
+  1. Global Head       : TripletMarginLoss on whole-sequence mean-pooled embeddings
+  2. Mutation-Site Head: Pairwise Contrastive Loss on the exact mutated residue (pos)
+  3. Local Window Head : Pairwise Contrastive Loss on the [pos-k .. pos+k] local context window
+                         (default k=3 -> 7-residue window, center included; supports 'mean' and 'distance' pooling)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import math
 from pathlib import Path
 
 import numpy as np
@@ -85,7 +79,7 @@ def pick_device(cuda_id=None):
         if cuda_id.lower() == "mps":
             if torch.backends.mps.is_available():
                 return "mps"
-            raise RuntimeError("MPS istendi fakat bu sistemde mevcut değil.")
+            raise RuntimeError("MPS requested but not available on this system.")
         idx = cuda_id.replace("cuda:", "")
         if not idx.isdigit():
             raise ValueError(f"Invalid --cuda: {cuda_id}")
@@ -113,10 +107,8 @@ def freeze_esm_except_last_n(esm_model, last_trainable_layers: int):
             if layer_idx >= freeze_before:
                 param.requires_grad = True
         elif any(x in name for x in ("embed_tokens", "contact_head", "lm_head")):
-            # leave these frozen; decoder use-case doesn't need LM head
             continue
 
-    # final layer norm often useful to train with upper layers
     for name, param in esm_model.named_parameters():
         if "emb_layer_norm_after" in name:
             param.requires_grad = True
@@ -166,17 +158,82 @@ def encode_sequences(esm_model, alphabet, sequences, device, max_seq_len):
     return pooled, residue_list
 
 
+def _normalize_positions(pos_or_list) -> list[int]:
+    if isinstance(pos_or_list, (list, tuple)):
+        return [int(p) for p in pos_or_list]
+    return [int(pos_or_list)]
+
+
+def extract_mut_site_vec(residue_seq: torch.Tensor, pos_or_list) -> torch.Tensor | None:
+    """Extract mutation-site vector(s) at 0-based position(s); averages if multiple positions."""
+    L = len(residue_seq)
+    positions = [p for p in _normalize_positions(pos_or_list) if 0 <= p < L]
+    if not positions:
+        return None
+    if len(positions) == 1:
+        return residue_seq[positions[0]]
+    return residue_seq[positions].mean(dim=0)
+
+
+def pool_local_window(
+    residue_seq: torch.Tensor,
+    pos_or_list,
+    window_k: int = 3,
+    window_pool: str = "mean",
+    window_tau: float = 2.0,
+) -> torch.Tensor | None:
+    """
+    Pool a [pos - window_k .. pos + window_k] local context window (center included).
+    For k=3 -> 7 residues (3 left + center + 3 right), boundary-clamped so N/C-terminal
+    truncation only averages over valid existing residues.
+
+    Supports:
+      - window_pool == 'mean'    : Equal-weighted mean over valid window residues.
+      - window_pool == 'distance': Exponential distance-decay weights exp(-|offset| / tau)
+                                   centered on the mutated residue.
+    """
+    L = len(residue_seq)
+    positions = [p for p in _normalize_positions(pos_or_list) if 0 <= p < L]
+    if not positions:
+        return None
+
+    pooled_per_site = []
+    for pos0 in positions:
+        start = max(0, pos0 - window_k)
+        end = min(L, pos0 + window_k + 1)  # exclusive
+        win_slice = residue_seq[start:end]  # [W_eff, D]
+
+        if window_pool == "mean":
+            pooled_per_site.append(win_slice.mean(dim=0))
+        elif window_pool == "distance":
+            offsets = torch.arange(start, end, device=residue_seq.device, dtype=residue_seq.dtype) - float(pos0)
+            weights = torch.exp(-offsets.abs() / max(window_tau, 1e-4))
+            weights = weights / weights.sum().clamp(min=1e-8)
+            pooled_per_site.append((win_slice * weights.unsqueeze(-1)).sum(dim=0))
+        else:
+            raise ValueError(f"Unsupported window_pool: {window_pool}")
+
+    if len(pooled_per_site) == 1:
+        return pooled_per_site[0]
+    return torch.stack(pooled_per_site, dim=0).mean(dim=0)
+
+
 def gather_local_pairs(local_head, wt_residues, pos_residues, neg_residues, pos_positions, neg_positions):
     wt_pos_vecs, pos_vecs = [], []
     wt_neg_vecs, neg_vecs = [], []
 
     for i in range(len(wt_residues)):
-        if pos_positions[i] < len(wt_residues[i]) and pos_positions[i] < len(pos_residues[i]):
-            wt_pos_vecs.append(wt_residues[i][pos_positions[i]])
-            pos_vecs.append(pos_residues[i][pos_positions[i]])
-        if neg_positions[i] < len(wt_residues[i]) and neg_positions[i] < len(neg_residues[i]):
-            wt_neg_vecs.append(wt_residues[i][neg_positions[i]])
-            neg_vecs.append(neg_residues[i][neg_positions[i]])
+        wt_p = extract_mut_site_vec(wt_residues[i], pos_positions[i])
+        mut_p = extract_mut_site_vec(pos_residues[i], pos_positions[i])
+        if wt_p is not None and mut_p is not None:
+            wt_pos_vecs.append(wt_p)
+            pos_vecs.append(mut_p)
+
+        wt_n = extract_mut_site_vec(wt_residues[i], neg_positions[i])
+        mut_n = extract_mut_site_vec(neg_residues[i], neg_positions[i])
+        if wt_n is not None and mut_n is not None:
+            wt_neg_vecs.append(wt_n)
+            neg_vecs.append(mut_n)
 
     if wt_pos_vecs:
         z_wt_pos = local_head(torch.stack(wt_pos_vecs))
@@ -187,6 +244,48 @@ def gather_local_pairs(local_head, wt_residues, pos_residues, neg_residues, pos_
     if wt_neg_vecs:
         z_wt_neg = local_head(torch.stack(wt_neg_vecs))
         z_neg = local_head(torch.stack(neg_vecs))
+    else:
+        z_wt_neg = z_neg = None
+
+    return z_wt_pos, z_pos, z_wt_neg, z_neg
+
+
+def gather_window_pairs(
+    window_head,
+    wt_residues,
+    pos_residues,
+    neg_residues,
+    pos_positions,
+    neg_positions,
+    window_k: int,
+    window_pool: str,
+    window_tau: float,
+):
+    wt_pos_vecs, pos_vecs = [], []
+    wt_neg_vecs, neg_vecs = [], []
+
+    for i in range(len(wt_residues)):
+        wt_p = pool_local_window(wt_residues[i], pos_positions[i], window_k, window_pool, window_tau)
+        mut_p = pool_local_window(pos_residues[i], pos_positions[i], window_k, window_pool, window_tau)
+        if wt_p is not None and mut_p is not None:
+            wt_pos_vecs.append(wt_p)
+            pos_vecs.append(mut_p)
+
+        wt_n = pool_local_window(wt_residues[i], neg_positions[i], window_k, window_pool, window_tau)
+        mut_n = pool_local_window(neg_residues[i], neg_positions[i], window_k, window_pool, window_tau)
+        if wt_n is not None and mut_n is not None:
+            wt_neg_vecs.append(wt_n)
+            neg_vecs.append(mut_n)
+
+    if wt_pos_vecs:
+        z_wt_pos = window_head(torch.stack(wt_pos_vecs))
+        z_pos = window_head(torch.stack(pos_vecs))
+    else:
+        z_wt_pos = z_pos = None
+
+    if wt_neg_vecs:
+        z_wt_neg = window_head(torch.stack(wt_neg_vecs))
+        z_neg = window_head(torch.stack(neg_vecs))
     else:
         z_wt_neg = z_neg = None
 
@@ -206,16 +305,49 @@ def local_contrastive_loss(z_wt_pos, z_pos, z_wt_neg, z_neg, margin, fallback_de
     return torch.tensor(0.0, device=fallback_device)
 
 
-def evaluate_phase1(esm_model, alphabet, global_head, local_head, val_records, device, max_seq_len, batch_size, margin):
+def _count_pairwise_hardness(z_wt_pos, z_pos, z_wt_neg, z_neg, margin: float):
+    easy_b = hard_b = n_b = 0
+    if z_wt_pos is not None and z_pos is not None:
+        d_ap = torch.sqrt(((z_wt_pos - z_pos) ** 2).sum(dim=-1) + 1e-8)
+        easy_b += int((d_ap < margin / 3).sum())
+        hard_b += int((d_ap >= margin).sum())
+        n_b += d_ap.shape[0]
+    if z_wt_neg is not None and z_neg is not None:
+        d_an = torch.sqrt(((z_wt_neg - z_neg) ** 2).sum(dim=-1) + 1e-8)
+        easy_b += int((d_an >= margin).sum())
+        hard_b += int((d_an < margin / 3).sum())
+        n_b += d_an.shape[0]
+    semi_b = max(0, n_b - easy_b - hard_b)
+    return easy_b, semi_b, hard_b
+
+
+def evaluate_phase1(
+    esm_model,
+    alphabet,
+    global_head,
+    local_head,
+    window_head,
+    val_records,
+    device,
+    max_seq_len,
+    batch_size,
+    margin,
+    window_k: int = 3,
+    window_pool: str = "mean",
+    window_tau: float = 2.0,
+):
     if not val_records:
         return {}
 
     esm_model.eval()
     global_head.eval()
     local_head.eval()
+    if window_head is not None:
+        window_head.eval()
 
     d_global_all = []
     d_local_all = []
+    d_window_all = []
     labels_all = []
     family_all = []
     per_family = {}
@@ -241,45 +373,70 @@ def evaluate_phase1(esm_model, alphabet, global_head, local_head, val_records, d
             z_wt_g_list.append(z_wt_g.cpu().numpy())
             z_mut_g_list.append(z_mut_g.cpu().numpy())
 
-            wt_local_vecs, mut_local_vecs, valid_meta = [], [], []
-            for i, pos0 in enumerate(positions):
-                if pos0 < len(wt_residues[i]) and pos0 < len(mut_residues[i]):
-                    wt_local_vecs.append(wt_residues[i][pos0])
-                    mut_local_vecs.append(mut_residues[i][pos0])
-                    valid_meta.append(i)
+            wt_local_vecs, mut_local_vecs, valid_meta_l = [], [], []
+            wt_win_vecs, mut_win_vecs, valid_meta_w = [], [], []
 
-            z_wt_l = z_mut_l = None
+            for i, pos0 in enumerate(positions):
+                wt_l = extract_mut_site_vec(wt_residues[i], pos0)
+                mut_l = extract_mut_site_vec(mut_residues[i], pos0)
+                if wt_l is not None and mut_l is not None:
+                    wt_local_vecs.append(wt_l)
+                    mut_local_vecs.append(mut_l)
+                    valid_meta_l.append(i)
+
+                if window_head is not None and window_pool != "none":
+                    wt_w = pool_local_window(wt_residues[i], pos0, window_k, window_pool, window_tau)
+                    mut_w = pool_local_window(mut_residues[i], pos0, window_k, window_pool, window_tau)
+                    if wt_w is not None and mut_w is not None:
+                        wt_win_vecs.append(wt_w)
+                        mut_win_vecs.append(mut_w)
+                        valid_meta_w.append(i)
+
+            d_global = torch.sqrt(((z_mut_g - z_wt_g) ** 2).sum(dim=-1) + 1e-8).cpu().numpy()
+
+            d_local = np.full(B, np.nan, dtype=np.float32)
             if wt_local_vecs:
                 z_wt_l = local_head(torch.stack(wt_local_vecs))
                 z_mut_l = local_head(torch.stack(mut_local_vecs))
-
-            d_global = torch.sqrt(((z_mut_g - z_wt_g) ** 2).sum(dim=-1) + 1e-8).cpu().numpy()
-            d_local = np.full(B, np.nan, dtype=np.float32)
-            if z_wt_l is not None:
                 d_local_valid = torch.sqrt(((z_mut_l - z_wt_l) ** 2).sum(dim=-1) + 1e-8).cpu().numpy()
-                for j, orig_i in enumerate(valid_meta):
+                for j, orig_i in enumerate(valid_meta_l):
                     d_local[orig_i] = d_local_valid[j]
+
+            d_window = np.full(B, np.nan, dtype=np.float32)
+            if wt_win_vecs and window_head is not None:
+                z_wt_w = window_head(torch.stack(wt_win_vecs))
+                z_mut_w = window_head(torch.stack(mut_win_vecs))
+                d_win_valid = torch.sqrt(((z_mut_w - z_wt_w) ** 2).sum(dim=-1) + 1e-8).cpu().numpy()
+                for j, orig_i in enumerate(valid_meta_w):
+                    d_window[orig_i] = d_win_valid[j]
 
             for i, rec in enumerate(batch):
                 label = int(rec["label"])
                 family = rec["family_key"]
                 dg = float(d_global[i])
                 dl = float(d_local[i]) if not np.isnan(d_local[i]) else 0.0
+                dw = float(d_window[i]) if not np.isnan(d_window[i]) else 0.0
                 d_global_all.append(dg)
                 d_local_all.append(dl)
+                d_window_all.append(dw)
                 labels_all.append(label)
                 family_all.append(family)
-                fam_stats = per_family.setdefault(family, {"pos_g": [], "neg_g": [], "pos_l": [], "neg_l": []})
+                fam_stats = per_family.setdefault(
+                    family, {"pos_g": [], "neg_g": [], "pos_l": [], "neg_l": [], "pos_w": [], "neg_w": []}
+                )
                 if label == 1:
                     fam_stats["pos_g"].append(dg)
                     fam_stats["pos_l"].append(dl)
+                    fam_stats["pos_w"].append(dw)
                 else:
                     fam_stats["neg_g"].append(dg)
                     fam_stats["neg_l"].append(dl)
+                    fam_stats["neg_w"].append(dw)
 
     labels = np.asarray(labels_all, dtype=np.int64)
     d_global = np.asarray(d_global_all, dtype=np.float32)
     d_local = np.asarray(d_local_all, dtype=np.float32)
+    d_window = np.asarray(d_window_all, dtype=np.float32)
     pos_mask = labels == 1
     neg_mask = labels == 0
 
@@ -288,18 +445,30 @@ def evaluate_phase1(esm_model, alphabet, global_head, local_head, val_records, d
         from sklearn.metrics import roc_auc_score
         metrics["auroc_g"] = float(roc_auc_score(labels, -d_global))
         metrics["auroc_l"] = float(roc_auc_score(labels, -d_local))
+        metrics["auroc_w"] = float(roc_auc_score(labels, -d_window)) if window_head is not None else 0.5
     else:
         metrics["auroc_g"] = 0.5
         metrics["auroc_l"] = 0.5
+        metrics["auroc_w"] = 0.5
+
+    if window_head is not None:
+        metrics["auroc_mean3"] = (metrics["auroc_g"] + metrics["auroc_l"] + metrics["auroc_w"]) / 3.0
+    else:
+        metrics["auroc_mean3"] = (metrics["auroc_g"] + metrics["auroc_l"]) / 2.0
 
     metrics["d_pos_g"] = float(d_global[pos_mask].mean()) if pos_mask.any() else 0.0
     metrics["d_neg_g"] = float(d_global[neg_mask].mean()) if neg_mask.any() else 0.0
     metrics["margin_g"] = metrics["d_neg_g"] - metrics["d_pos_g"]
+
     metrics["d_pos_l"] = float(d_local[pos_mask].mean()) if pos_mask.any() else 0.0
     metrics["d_neg_l"] = float(d_local[neg_mask].mean()) if neg_mask.any() else 0.0
     metrics["margin_l"] = metrics["d_neg_l"] - metrics["d_pos_l"]
 
-    triplet_losses_g, triplet_losses_l = [], []
+    metrics["d_pos_w"] = float(d_window[pos_mask].mean()) if pos_mask.any() else 0.0
+    metrics["d_neg_w"] = float(d_window[neg_mask].mean()) if neg_mask.any() else 0.0
+    metrics["margin_w"] = metrics["d_neg_w"] - metrics["d_pos_w"]
+
+    triplet_losses_g, triplet_losses_l, triplet_losses_w = [], [], []
     for fam_stats in per_family.values():
         for dp in fam_stats["pos_g"]:
             for dn in fam_stats["neg_g"]:
@@ -307,16 +476,21 @@ def evaluate_phase1(esm_model, alphabet, global_head, local_head, val_records, d
         for dp in fam_stats["pos_l"]:
             for dn in fam_stats["neg_l"]:
                 triplet_losses_l.append(max(0.0, dp - dn + margin))
+        for dp in fam_stats["pos_w"]:
+            for dn in fam_stats["neg_w"]:
+                triplet_losses_w.append(max(0.0, dp - dn + margin))
 
     metrics["val_loss_g"] = float(np.mean(triplet_losses_g)) if triplet_losses_g else 0.0
     metrics["val_loss_l"] = float(np.mean(triplet_losses_l)) if triplet_losses_l else 0.0
-    metrics["val_loss"] = metrics["val_loss_g"] + metrics["val_loss_l"]
+    metrics["val_loss_w"] = float(np.mean(triplet_losses_w)) if triplet_losses_w else 0.0
+    if window_head is not None:
+        metrics["val_loss"] = (metrics["val_loss_g"] + metrics["val_loss_l"] + metrics["val_loss_w"]) / 3.0
+    else:
+        metrics["val_loss"] = (metrics["val_loss_g"] + metrics["val_loss_l"]) / 2.0
 
-    # --- additional ContVAR metrics ---
-    z_wt_np = np.concatenate(z_wt_g_list, axis=0)   # [N, D]
-    z_mut_np = np.concatenate(z_mut_g_list, axis=0)  # [N, D]
+    z_wt_np = np.concatenate(z_wt_g_list, axis=0)
+    z_mut_np = np.concatenate(z_mut_g_list, axis=0)
 
-    # alignment: E[||z_wt - z_pos||^2] (positive pairs only)
     if pos_mask.any():
         diff_pos = z_wt_np[pos_mask] - z_mut_np[pos_mask]
         metrics["alignment"] = float((diff_pos ** 2).sum(axis=-1).mean())
@@ -330,16 +504,11 @@ def evaluate_phase1(esm_model, alphabet, global_head, local_head, val_records, d
     else:
         metrics["cos_neg"] = 0.0
 
-    # uniformity: log E[exp(-2*||z_i - z_j||^2)] over WT embeddings
-    # For L2-normalized vectors: ||z_i - z_j||^2 = 2 - 2*(z_i·z_j)
     gram = z_wt_np @ z_wt_np.T
     sq_dists_u = np.clip(2.0 - 2.0 * gram, 0.0, None)
     metrics["uniformity"] = float(np.log(np.mean(np.exp(-2.0 * sq_dists_u)) + 1e-30))
-
-    # emb_std: mean feature-wise std of WT validation embeddings
     metrics["emb_std"] = float(z_wt_np.std(axis=0).mean())
 
-    # acc_g: fraction of proteins where mean_d_pos < mean_d_neg
     acc_g_correct = 0
     acc_g_total = 0
     for fam_stats in per_family.values():
@@ -351,27 +520,33 @@ def evaluate_phase1(esm_model, alphabet, global_head, local_head, val_records, d
     return metrics
 
 
-def save_phase1_checkpoint(path, esm_model, global_head, local_head, args):
-    torch.save(
-        {
-            "esm_state_dict": esm_model.state_dict(),
-            "global_head_state_dict": global_head.state_dict(),
-            "local_head_state_dict": local_head.state_dict(),
-            "esm_dim": esm_model.embed_dim,
-            "out_dim": args.out_dim,
-            "esm_model_name": args.esm_model,
-            "last_trainable_layers": args.last_trainable_layers,
-        },
-        path,
-    )
+def save_phase1_checkpoint(path, esm_model, global_head, local_head, window_head, args, epoch: int, val_metrics: dict):
+    payload = {
+        "esm_state_dict": esm_model.state_dict(),
+        "global_head_state_dict": global_head.state_dict(),
+        "local_head_state_dict": local_head.state_dict(),
+        "esm_dim": esm_model.embed_dim,
+        "out_dim": args.out_dim,
+        "esm_model_name": args.esm_model,
+        "last_trainable_layers": args.last_trainable_layers,
+        "window_k": args.window_k,
+        "window_pool": args.window_pool,
+        "window_tau": args.window_tau,
+        "select_by": args.select_by,
+        "epoch": epoch,
+        "val_metrics": val_metrics,
+    }
+    if window_head is not None:
+        payload["window_head_state_dict"] = window_head.state_dict()
+    torch.save(payload, path)
 
 
 def main():
     repo_root = Path(__file__).resolve().parents[1]
-    parser = argparse.ArgumentParser(description="Phase1 DMS backbone fine-tuning")
-    parser.add_argument("--backbone", required=True, help="Phase0 backbone_best.pt")
+    parser = argparse.ArgumentParser(description="Phase 1 DMS backbone fine-tuning (Global + Mut-Site + Local Window)")
+    parser.add_argument("--backbone", required=True, help="Phase 0 backbone_best.pt (or full_model_best.pt)")
     parser.add_argument("--esm_model", default="esm2_t33_650M_UR50D")
-    parser.add_argument("--triplet_json", default=str(repo_root / ".." / "triplet_data.json"))
+    parser.add_argument("--triplet_json", default=str(repo_root / "triplet_data.json"))
     parser.add_argument(
         "--reference_csv",
         default=str(repo_root / "data" / "raw" / "DMS_ProteinGym_substitutions" / "0_DMS_substitutions_reference_file.csv"),
@@ -379,32 +554,75 @@ def main():
     parser.add_argument(
         "--proteins_csv",
         default=None,
-        help="Variant/WT sequence table, e.g. updated_version/data/proteins 2.csv. If provided, this is the primary Phase1 sequence source.",
+        help="Variant/WT sequence table, e.g. proteins 2.csv. Primary Phase 1 sequence source if provided.",
     )
-    parser.add_argument("--split_json", default=None,required=True)
+    parser.add_argument("--split_json", default=None, required=True)
     parser.add_argument("--out_dir", required=True)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--lr_backbone", type=float, default=5e-6)
     parser.add_argument("--lr_global_head", type=float, default=1e-4)
     parser.add_argument("--lr_local_head", type=float, default=1e-4)
+    parser.add_argument("--lr_window_head", type=float, default=1e-4)
     parser.add_argument("--margin", type=float, default=0.3)
     parser.add_argument("--out_dim", type=int, default=256)
     parser.add_argument("--last_trainable_layers", type=int, default=8)
     parser.add_argument("--max_seq_len", type=int, default=1022)
+    parser.add_argument(
+        "--window_k",
+        type=int,
+        default=3,
+        help="Half-window radius k around mutated residue (default: 3 -> 7-residue window [p-3..p+3], center included)",
+    )
+    parser.add_argument(
+        "--window_pool",
+        choices=["mean", "distance", "none"],
+        default="mean",
+        help="Pooling strategy for the local window head: 'mean' (equal weights), 'distance' (exp(-|d|/tau)), or 'none' (disable 3rd head)",
+    )
+    parser.add_argument(
+        "--window_tau",
+        type=float,
+        default=2.0,
+        help="Distance decay temperature tau for --window_pool distance (w_d = exp(-|d|/tau))",
+    )
+    parser.add_argument(
+        "--select_by",
+        choices=["auroc_mean3", "auroc_g", "val_loss"],
+        default="auroc_mean3",
+        help="Validation criterion for selecting phase1_backbone_best.pt (default: auroc_mean3 = (auroc_g + auroc_l + auroc_w)/3)",
+    )
     parser.add_argument("--limit_families", type=int, default=None)
     parser.add_argument("--cuda", default=None)
     parser.add_argument("--min_lr", type=float, default=1e-6, help="Cosine annealing eta_min for all param groups")
     parser.add_argument("--project_name", default="contvar-phase1-dms-backbone")
-    parser.add_argument("--run_name", default="phase1_dms_backbone_finetune")
+    parser.add_argument("--run_name", default=None)
     parser.add_argument("--no_wandb", action="store_true")
     args = parser.parse_args()
 
-    device = pick_device(args.cuda)
-    print(f"[INFO] Device: {device}")
+    use_window_head = args.window_pool != "none"
+    W = 2 * args.window_k + 1
+    if args.run_name is None:
+        args.run_name = f"phase1_win{W}_{args.window_pool}" if use_window_head else "phase1_no_window"
 
+    device = pick_device(args.cuda)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    print("=" * 78)
+    print("[CONFIG] ContVAR Phase 1 DMS Fine-Tuning (3-Head Multi-Scale Encoder)")
+    print("=" * 78)
+    print(f"[INFO] Device               : {device}")
+    print(f"[INFO] Phase 0 init ckpt    : {Path(args.backbone).resolve()}")
+    print(f"[INFO] DMS triplet JSON     : {Path(args.triplet_json).resolve()}")
+    print(f"[INFO] DMS split JSON       : {Path(args.split_json).resolve()}")
+    print(f"[INFO] DMS reference CSV    : {Path(args.reference_csv).resolve() if args.reference_csv else None}")
+    print(f"[INFO] DMS proteins CSV     : {Path(args.proteins_csv).resolve() if args.proteins_csv else None}")
+    print(f"[INFO] Output checkpoint dir: {out_dir.resolve()}")
+    print(f"[INFO] Window head enabled  : {use_window_head} (k={args.window_k} -> {W} residues [p-{args.window_k}..p+{args.window_k}], center included)")
+    print(f"[INFO] Window pooling mode  : {args.window_pool}" + (f" (tau={args.window_tau})" if args.window_pool == "distance" else ""))
+    print(f"[INFO] Best ckpt criterion  : {args.select_by}")
+    print("=" * 78)
 
     families, skipped = build_phase1_families(
         args.triplet_json,
@@ -420,7 +638,7 @@ def main():
     train_ds = DMSTripletSequenceDataset(families)
     val_records = build_validation_records(families)
     print(f"[INFO] Train triplets: {len(train_ds)}")
-    print(f"[INFO] Val records: {len(val_records)}")
+    print(f"[INFO] Val records   : {len(val_records)}")
 
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0, collate_fn=collate_triplets
@@ -431,13 +649,50 @@ def main():
     )
     global_head = ProjectionHead(esm_model.embed_dim, args.out_dim, deep=True).to(device)
     local_head = ProjectionHead(esm_model.embed_dim, args.out_dim, deep=False).to(device)
+    window_head = ProjectionHead(esm_model.embed_dim, args.out_dim, deep=False).to(device) if use_window_head else None
 
     backbone_params = [p for p in esm_model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW([
+    n_total_esm = sum(p.numel() for p in esm_model.parameters())
+    n_train_esm = sum(p.numel() for p in backbone_params)
+    n_head_g = sum(p.numel() for p in global_head.parameters())
+    n_head_l = sum(p.numel() for p in local_head.parameters())
+    n_head_w = sum(p.numel() for p in window_head.parameters()) if window_head is not None else 0
+
+    if use_window_head:
+        offsets_demo = torch.arange(-args.window_k, args.window_k + 1, dtype=torch.float32)
+        if args.window_pool == "mean":
+            w_demo = torch.full_like(offsets_demo, 1.0 / len(offsets_demo))
+        else:
+            w_demo = torch.exp(-offsets_demo.abs() / max(args.window_tau, 1e-4))
+            w_demo = w_demo / w_demo.sum()
+        w_str = ", ".join(f"{int(o):+d}:{w:.3f}" for o, w in zip(offsets_demo, w_demo))
+    else:
+        w_str = "DISABLED"
+
+    print("-" * 78)
+    print("[ARCHITECTURE & LOSS VALIDATION SUMMARY]")
+    print(f"  * Backbone       : {args.esm_model} | Total params: {n_total_esm:,} | Trainable (last {args.last_trainable_layers} layers): {n_train_esm:,}")
+    print(f"  * Head 1 (Global): MLP(1280->256->256->256, L2-norm) [{n_head_g:,} params] | Loss: TripletMarginLoss(margin={args.margin})")
+    print(f"  * Head 2 (Mut)   : MLP(1280->256->256, L2-norm)      [{n_head_l:,} params] | Loss: PairwiseContrastive(margin={args.margin}) on pos")
+    if window_head is not None:
+        print(f"  * Head 3 (Window): MLP(1280->256->256, L2-norm)      [{n_head_w:,} params] | Loss: PairwiseContrastive(margin={args.margin}) on [pos-{args.window_k}..pos+{args.window_k}]")
+        print(f"  * Window Weights : [{w_str}] (center mutation at offset +0 INCLUDED)")
+        print("  * Total Loss     : (Loss_global + Loss_mut + Loss_window) / 3.0")
+    else:
+        print("  * Head 3 (Window): DISABLED")
+        print("  * Total Loss     : (Loss_global + Loss_mut) / 2.0")
+    print(f"  * Best Checkpoint: selected by '{args.select_by}' -> saved to {out_dir / 'phase1_backbone_best.pt'}")
+    print("-" * 78)
+    first_batch_logged = False
+    param_groups = [
         {"params": backbone_params, "lr": args.lr_backbone},
         {"params": global_head.parameters(), "lr": args.lr_global_head},
         {"params": local_head.parameters(), "lr": args.lr_local_head},
-    ])
+    ]
+    if window_head is not None:
+        param_groups.append({"params": window_head.parameters(), "lr": args.lr_window_head})
+
+    optimizer = torch.optim.AdamW(param_groups)
     triplet_loss_fn = nn.TripletMarginLoss(margin=args.margin, p=2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=args.epochs, eta_min=args.min_lr
@@ -448,25 +703,33 @@ def main():
         wandb.init(
             project=args.project_name,
             name=args.run_name,
-            config={**vars(args),
-                    "task": "DMS-based encoder adaptation",
-                    "encoder_label": "Phase 0 (GO) -> Phase 1 (DMS)",
-                    "encoder_initialization": "Phase 0 GO-pretrained backbone; see backbone path",
-                    "training_history_note": "Cumulative GO then DMS adaptation, not a DMS-only control."},
+            config={
+                **vars(args),
+                "window_size": W,
+                "center_mutation_included_in_window": True,
+                "task": "DMS-based 3-scale encoder adaptation (Global + Mut-Site + Local Window)",
+                "encoder_label": f"Phase 0 (GO) -> Phase 1 (DMS, win={W}, pool={args.window_pool})",
+            },
         )
 
-    best_score = -1.0
+    best_score = -float("inf")
+    best_global_auroc = -float("inf")
+    best_epoch = 0
     best_backbone_path = out_dir / "phase1_backbone_best.pt"
     best_full_path = out_dir / "phase1_full_best.pt"
+    best_global_backbone_path = out_dir / "phase1_backbone_best_global_auroc.pt"
 
     for epoch in range(1, args.epochs + 1):
         esm_model.train()
         global_head.train()
         local_head.train()
+        if window_head is not None:
+            window_head.train()
 
-        total_loss = total_loss_g = total_loss_l = 0.0
+        total_loss = total_loss_g = total_loss_l = total_loss_w = 0.0
         total_easy_g = total_semi_hard_g = total_hard_g = 0
         total_easy_l = total_semi_hard_l = total_hard_l = 0
+        total_easy_w = total_semi_hard_w = total_hard_w = 0
         total_emb_std = 0.0
         n_batches = 0
 
@@ -488,45 +751,75 @@ def main():
             wt_pooled, pos_pooled, neg_pooled = pooled[:B], pooled[B:2*B], pooled[2*B:]
             wt_residues, pos_residues, neg_residues = residues[:B], residues[B:2*B], residues[2*B:]
 
+            # 1. Global Head (Triplet Loss)
             z_wt_g = global_head(wt_pooled)
             z_pos_g = global_head(pos_pooled)
             z_neg_g = global_head(neg_pooled)
             loss_g = triplet_loss_fn(z_wt_g, z_pos_g, z_neg_g)
 
-            z_wt_pos, z_pos, z_wt_neg, z_neg = gather_local_pairs(
+            # 2. Mutation-Site Head (Pairwise Contrastive Loss)
+            z_wt_pos_l, z_pos_l, z_wt_neg_l, z_neg_l = gather_local_pairs(
                 local_head, wt_residues, pos_residues, neg_residues, pos_positions, neg_positions
             )
             loss_l = local_contrastive_loss(
-                z_wt_pos, z_pos, z_wt_neg, z_neg, args.margin, fallback_device=wt_pooled.device
+                z_wt_pos_l, z_pos_l, z_wt_neg_l, z_neg_l, args.margin, fallback_device=wt_pooled.device
             )
-            loss = (loss_g + loss_l) / 2.0
 
-            # --- per-batch hardness & emb_std (no extra grad graph) ---
+            # 3. Local Context Window Head (Pairwise Contrastive Loss on [p-k..p+k])
+            if window_head is not None:
+                z_wt_pos_w, z_pos_w, z_wt_neg_w, z_neg_w = gather_window_pairs(
+                    window_head,
+                    wt_residues,
+                    pos_residues,
+                    neg_residues,
+                    pos_positions,
+                    neg_positions,
+                    window_k=args.window_k,
+                    window_pool=args.window_pool,
+                    window_tau=args.window_tau,
+                )
+                loss_w = local_contrastive_loss(
+                    z_wt_pos_w, z_pos_w, z_wt_neg_w, z_neg_w, args.margin, fallback_device=wt_pooled.device
+                )
+                loss = (loss_g + loss_l + loss_w) / 3.0
+            else:
+                z_wt_pos_w = z_pos_w = z_wt_neg_w = z_neg_w = None
+                loss_w = torch.tensor(0.0, device=wt_pooled.device)
+                loss = (loss_g + loss_l) / 2.0
+
+            if not first_batch_logged:
+                print(
+                    f"[SANITY CHECK — First Training Batch]\n"
+                    f"  batch_size={B} | wt_pooled={tuple(wt_pooled.shape)} | z_wt_g={tuple(z_wt_g.shape)}\n"
+                    f"  z_wt_pos_l={tuple(z_wt_pos_l.shape) if z_wt_pos_l is not None else None} | "
+                    f"z_wt_pos_w={tuple(z_wt_pos_w.shape) if z_wt_pos_w is not None else None}\n"
+                    f"  initial losses -> G={loss_g.item():.4f}, L={loss_l.item():.4f}, W={loss_w.item():.4f}, Total={loss.item():.4f}"
+                )
+                first_batch_logged = True
+
             with torch.no_grad():
                 d_ap_g = torch.sqrt(((z_wt_g - z_pos_g) ** 2).sum(dim=-1) + 1e-8)
                 d_an_g = torch.sqrt(((z_wt_g - z_neg_g) ** 2).sum(dim=-1) + 1e-8)
-                easy_g_b  = int((d_an_g >= d_ap_g + args.margin).sum())
-                hard_g_b  = int((d_an_g <= d_ap_g).sum())
-                total_easy_g      += easy_g_b
-                total_hard_g      += hard_g_b
+                easy_g_b = int((d_an_g >= d_ap_g + args.margin).sum())
+                hard_g_b = int((d_an_g <= d_ap_g).sum())
+                total_easy_g += easy_g_b
+                total_hard_g += hard_g_b
                 total_semi_hard_g += B - easy_g_b - hard_g_b
 
-                easy_l_b = hard_l_b = n_l = 0
-                if z_wt_pos is not None and z_pos is not None:
-                    d_ap_l = torch.sqrt(((z_wt_pos - z_pos) ** 2).sum(dim=-1) + 1e-8)
-                    # attract: easy if nearly collapsed, hard if beyond margin
-                    easy_l_b += int((d_ap_l < args.margin / 3).sum())
-                    hard_l_b += int((d_ap_l >= args.margin).sum())
-                    n_l += d_ap_l.shape[0]
-                if z_wt_neg is not None and z_neg is not None:
-                    d_an_l = torch.sqrt(((z_wt_neg - z_neg) ** 2).sum(dim=-1) + 1e-8)
-                    # repel: easy if d >= margin (zero loss), hard if d < margin/3
-                    easy_l_b += int((d_an_l >= args.margin).sum())
-                    hard_l_b += int((d_an_l < args.margin / 3).sum())
-                    n_l += d_an_l.shape[0]
-                total_easy_l      += easy_l_b
-                total_hard_l      += hard_l_b
-                total_semi_hard_l += max(0, n_l - easy_l_b - hard_l_b)
+                easy_l_b, semi_l_b, hard_l_b = _count_pairwise_hardness(
+                    z_wt_pos_l, z_pos_l, z_wt_neg_l, z_neg_l, args.margin
+                )
+                total_easy_l += easy_l_b
+                total_semi_hard_l += semi_l_b
+                total_hard_l += hard_l_b
+
+                if window_head is not None:
+                    easy_w_b, semi_w_b, hard_w_b = _count_pairwise_hardness(
+                        z_wt_pos_w, z_pos_w, z_wt_neg_w, z_neg_w, args.margin
+                    )
+                    total_easy_w += easy_w_b
+                    total_semi_hard_w += semi_w_b
+                    total_hard_w += hard_w_b
 
                 all_g_emb = torch.cat([z_wt_g, z_pos_g, z_neg_g], dim=0)
                 total_emb_std += float(all_g_emb.std(dim=0).mean())
@@ -538,28 +831,48 @@ def main():
             total_loss += loss.item()
             total_loss_g += loss_g.item()
             total_loss_l += loss_l.item()
+            total_loss_w += loss_w.item()
             n_batches += 1
 
         avg_loss = total_loss / max(1, n_batches)
         avg_loss_g = total_loss_g / max(1, n_batches)
         avg_loss_l = total_loss_l / max(1, n_batches)
+        avg_loss_w = total_loss_w / max(1, n_batches)
         avg_emb_std = total_emb_std / max(1, n_batches)
         lr_global = optimizer.param_groups[1]["lr"]
-        lr_local  = optimizer.param_groups[2]["lr"]
+        lr_local = optimizer.param_groups[2]["lr"]
+        lr_window = optimizer.param_groups[3]["lr"] if window_head is not None else 0.0
 
         val_metrics = evaluate_phase1(
-            esm_model, alphabet, global_head, local_head,
-            val_records, device, args.max_seq_len, args.batch_size, args.margin
+            esm_model,
+            alphabet,
+            global_head,
+            local_head,
+            window_head,
+            val_records,
+            device,
+            args.max_seq_len,
+            args.batch_size,
+            args.margin,
+            window_k=args.window_k,
+            window_pool=args.window_pool,
+            window_tau=args.window_tau,
         )
-        val_score = val_metrics.get("auroc_g", 0.0)
+
+        if args.select_by == "auroc_mean3":
+            val_score = val_metrics.get("auroc_mean3", 0.0)
+        elif args.select_by == "auroc_g":
+            val_score = val_metrics.get("auroc_g", 0.0)
+        else:
+            val_score = -val_metrics.get("val_loss", 0.0)
 
         print(
             f"[EPOCH {epoch:02d}/{args.epochs}] "
-            f"loss={avg_loss:.4f} (G={avg_loss_g:.4f}, L={avg_loss_l:.4f}) | "
-            f"val_auroc_g={val_metrics.get('auroc_g', 0.):.4f} "
-            f"val_auroc_l={val_metrics.get('auroc_l', 0.):.4f} "
-            f"val_margin_g={val_metrics.get('margin_g', 0.):.4f} "
-            f"val_margin_l={val_metrics.get('margin_l', 0.):.4f}"
+            f"loss={avg_loss:.4f} (G={avg_loss_g:.4f}, L={avg_loss_l:.4f}, W={avg_loss_w:.4f}) | "
+            f"val_auroc: G={val_metrics.get('auroc_g', 0.):.4f} "
+            f"L={val_metrics.get('auroc_l', 0.):.4f} "
+            f"W={val_metrics.get('auroc_w', 0.):.4f} "
+            f"Mean3={val_metrics.get('auroc_mean3', 0.):.4f}"
         )
 
         scheduler.step()
@@ -570,44 +883,67 @@ def main():
                 "train/loss": avg_loss,
                 "train/loss_g": avg_loss_g,
                 "train/loss_l": avg_loss_l,
+                "train/loss_w": avg_loss_w,
                 "train/easy_g": total_easy_g,
                 "train/semi_hard_g": total_semi_hard_g,
                 "train/hard_g": total_hard_g,
                 "train/easy_l": total_easy_l,
                 "train/semi_hard_l": total_semi_hard_l,
                 "train/hard_l": total_hard_l,
+                "train/easy_w": total_easy_w,
+                "train/semi_hard_w": total_semi_hard_w,
+                "train/hard_w": total_hard_w,
                 "train/emb_std": avg_emb_std,
                 "train/lr_global": lr_global,
                 "train/lr_local": lr_local,
+                "train/lr_window": lr_window,
             }
-            for k, v in val_metrics.items():
-                log_dict[f"val/{k}"] = v
+            for k_m, v_m in val_metrics.items():
+                log_dict[f"val/{k_m}"] = v_m
             wandb.log(log_dict)
 
         latest_backbone_path = out_dir / "phase1_backbone_latest.pt"
         latest_full_path = out_dir / "phase1_full_latest.pt"
-        save_phase1_checkpoint(latest_backbone_path, esm_model, global_head, local_head, args)
-        save_phase1_checkpoint(latest_full_path, esm_model, global_head, local_head, args)
+        save_phase1_checkpoint(latest_backbone_path, esm_model, global_head, local_head, window_head, args, epoch, val_metrics)
+        save_phase1_checkpoint(latest_full_path, esm_model, global_head, local_head, window_head, args, epoch, val_metrics)
 
         if val_score > best_score:
             best_score = val_score
-            save_phase1_checkpoint(best_backbone_path, esm_model, global_head, local_head, args)
-            save_phase1_checkpoint(best_full_path, esm_model, global_head, local_head, args)
-            print(f"[SAVE] New best Phase1 checkpoint -> {best_backbone_path} (val_auroc_g={best_score:.4f})")
+            best_epoch = epoch
+            save_phase1_checkpoint(best_backbone_path, esm_model, global_head, local_head, window_head, args, epoch, val_metrics)
+            save_phase1_checkpoint(best_full_path, esm_model, global_head, local_head, window_head, args, epoch, val_metrics)
+            print(
+                f"[SAVE] New best Phase1 checkpoint -> {best_backbone_path} "
+                f"({args.select_by}={best_score:.4f} at epoch {epoch})"
+            )
+
+        val_auroc_g = val_metrics.get("auroc_g", 0.0)
+        if val_auroc_g > best_global_auroc:
+            best_global_auroc = val_auroc_g
+            save_phase1_checkpoint(best_global_backbone_path, esm_model, global_head, local_head, window_head, args, epoch, val_metrics)
 
     if use_wandb:
         wandb.finish()
 
     summary = {
-        "best_val_auroc_g": best_score,
+        "select_by": args.select_by,
+        "best_val_score": best_score,
+        "best_val_auroc_g": best_global_auroc,
+        "best_epoch": best_epoch,
+        "window_k": args.window_k,
+        "window_size": W,
+        "center_mutation_included_in_window": True,
+        "window_pool": args.window_pool,
+        "window_tau": args.window_tau,
         "best_backbone": str(best_backbone_path),
         "best_full": str(best_full_path),
+        "best_global_auroc_backbone": str(best_global_backbone_path),
         "train_triplets": len(train_ds),
         "val_records": len(val_records),
     }
     with open(out_dir / "phase1_summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
-    print("[DONE] Phase1 backbone fine-tuning complete")
+    print(f"[DONE] Phase 1 fine-tuning complete. Summary written to {out_dir / 'phase1_summary.json'}")
 
 
 if __name__ == "__main__":

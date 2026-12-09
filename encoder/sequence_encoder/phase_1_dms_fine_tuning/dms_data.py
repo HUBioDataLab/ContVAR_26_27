@@ -281,8 +281,8 @@ def build_phase1_families(
     with open(triplet_json, "r", encoding="utf-8") as f:
         triplet_data = json.load(f)
 
-    reference_index = build_reference_index(reference_csv) if reference_csv else {}
-    proteins_index = load_proteins_index(proteins_csv) if proteins_csv else {}
+    reference_index = build_reference_index(reference_csv) if (reference_csv and Path(reference_csv).is_file()) else {}
+    proteins_index = load_proteins_index(proteins_csv) if (proteins_csv and Path(proteins_csv).is_file()) else {}
     split_data = load_split_json(split_json)
 
     family_keys = list(triplet_data.keys())

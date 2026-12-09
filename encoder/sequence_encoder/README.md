@@ -2,6 +2,24 @@
 
 Predicts the functional impact of protein variants using a multi-stage training pipeline built on top of ESM-2.
 
+The current V5 inference setting is **fixed first 1022 residues**, with a
+7-residue local window and masks. See [First1022 inference](FIRST1022_INFERENCE.md).
+`run_extract_server.sh` now uses this filtered, inference-only pipeline. Use its
+prepared tables and freshly generated H5s together. Existing weights are retained.
+
+[Paired crop repair](PAIRED_CROP_REPAIR.md) documents the previous mutation-centered
+crop protocol; its repair scripts remain available for reproducing that version.
+`run_phase1_and_extract_v5_server.sh` is a historical training-plus-crop runner;
+do not use it for this inference-only refresh.
+
+An opt-in **pair-conditioned global attention pooling** experiment is available
+in [PAIR_ATTENTION_POOLING.md](PAIR_ATTENTION_POOLING.md), launched with
+`run_pair_attention_server.sh`. It starts from the existing frozen Phase-1 mean
+backbone, trains a pair-specific global readout on DMS data, and publishes a new
+First1022 package with unchanged site/window features. It does not replace the
+default mean workflow or overwrite existing weights/data. WT global keys in this
+alternative are protein-variant-pair-specific, not protein-only keys.
+
 ```
 Raw protein sequences
         │
