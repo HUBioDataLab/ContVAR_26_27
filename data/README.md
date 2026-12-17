@@ -8,6 +8,7 @@ data/
 │   ├── phase3_seq_phase1_global.h5        # [1280] global mean-pooled sequence embeddings
 │   ├── phase3_seq_phase1_local.h5         # [1280] mutation-site residue embeddings
 │   ├── phase3_seq_phase1_window.h5        # [33, 1280] local context window (p-16..p+16) + mask
+│   ├── phase3_seq_{phase0,raw}_{global,local}.h5  # optional: same keys/shapes from the Phase 0 / raw ESM-2 backbone
 │   └── go_terms_embeddings_anc2vec.npz    # [200] Anc2vec GO term embeddings
 ├── prepared/
 │   ├── easy_{train,val,test}.tsv          # Prepared easy split tables

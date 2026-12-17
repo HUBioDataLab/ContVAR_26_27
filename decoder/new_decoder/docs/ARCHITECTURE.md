@@ -32,12 +32,34 @@ reader is called twice. Mutation/global adapters have different weights.
 
 Attention currently selects among **two pooled scale tokens**, not residues:
 per-head self-attention is 2×2 and GO cross-attention is 1×2. Attention weights
-are not causal or experimental explanations.
+are not causal or experimental explanations. With a second ESM source (see
+below) the same reader selects among four tokens (4×4 and 1×4).
 
 `available:[B,S]` uses True for present scales. All-missing examples are rejected;
 masked features cannot contribute to attention. Model-level support for more
 pooled scales does not automatically extend the data loader or add a window
 pooling/comparison implementation.
+
+## Additional frozen ESM sources
+
+![Multi-source pipeline](architecture_sources.svg)
+
+`--sources` (default `phase1`) selects which frozen ESM-2 variants feed the
+decoder: `phase1` (DMS fine-tuned), `phase0` (GO pre-trained) and `raw`
+(pretrained, no fine-tuning). Every extra source adds the same two levels as
+**extra tokens**, not wider vectors: `mut_raw` and `global_raw`, or
+`mut_phase0` and `global_phase0`. Each has its own adapter (LayerNorm →
+Linear(1280,128) → GELU) and type embedding, so sources never mix before the
+GO readout and the GO query can weight them separately (`attention` output).
+`phase1` keeps the names `mut`/`global`, so default models, checkpoints and
+state names are unchanged. Sources are always ordered phase1, phase0, raw.
+
+Each source needs `data/embeddings/phase3_seq_<source>_{global,local}.h5` with
+the same keys as the phase1 files. A row is usable only if its keys exist in
+**every** selected source, so cohorts differ by source set; prepared tables go
+to `data/prepared/new_decoder_<sources joined by +>`. Compare source sets on the
+same cohort: train a single-source baseline on the intersection cohort with
+`--data-dir` pointing at the multi-source prepared directory.
 
 ## Joint models
 
@@ -138,6 +160,7 @@ m_i = MLP([h_WT_i, h_VAR_i, h_VAR_i-h_WT_i, h_WT_i*h_VAR_i])
 ```
 
 It requires aligned residue features, padding masks and a readout before fusion.
-New pooled scales require adapters, type identities, loader/preparation changes
-and retraining. Cached vectors cannot support encoder LoRA or end-to-end
+New pooled scales of an existing ESM source (not the window) need a new level in
+`config.LEVELS`, adapters, type identities, loader/preparation changes and
+retraining. Cached vectors cannot support encoder LoRA or end-to-end
 backbone updates. No such extensions are silently enabled by this integration.

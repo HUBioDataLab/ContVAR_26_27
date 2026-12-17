@@ -51,8 +51,9 @@ def deterministic(model: nn.Module) -> Iterator[None]:
 class GOReader(nn.Module):
     """Contextualize scale tokens, then read them using one GO query.
 
-    One instance is shared between WT and VAR. Each current side has two
-    pooled scale tokens, rather than a residue-level sequence memory.
+    One instance is shared between WT and VAR. Each side has one pooled token
+    per scale (a pooled level from one frozen ESM source, so two tokens for a
+    single source and four for two), not a residue-level sequence memory.
     """
 
     def __init__(self, width: int, heads: int) -> None:
@@ -91,8 +92,10 @@ class GOReader(nn.Module):
 class PairedGODecoder(nn.Module):
     """Joint WT/VAR/GO learning versus shared single-state score subtraction.
 
-    Each side is {scale: [B, input_dim]}. Future pooled local_window/pocket
-    scales can have their own dimensions. No delta embedding is added here.
+    Each side is {scale: [B, input_dim]}; every scale gets its own adapter and
+    type embedding, so extra ESM sources are extra tokens, not wider vectors.
+    Future pooled local_window/pocket scales can have their own dimensions.
+    No delta embedding is added here.
     """
 
     def __init__(

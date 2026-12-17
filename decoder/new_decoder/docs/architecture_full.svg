@@ -1,0 +1,258 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1915" viewBox="0 0 1500 1915">
+<title>ContVAR PairedGODecoder - end-to-end flow</title>
+<defs><marker id="ar" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#475569"/></marker></defs>
+<style>text{font-family:Arial,Helvetica,sans-serif;fill:#0f172a}.title{font-size:26px;font-weight:bold}.sub{font-size:14px;fill:#334155}.sec{font-size:16px;font-weight:bold;fill:#1e293b}.halo{stroke:#fff;stroke-width:6px;paint-order:stroke;stroke-linejoin:round}.b{font-size:14px;font-weight:bold}.t{font-size:13px}.ph{font-size:13px;font-weight:bold;fill:#475569}.note{font-size:12.5px;fill:#475569}.ln{stroke:#475569;stroke-width:1.7;fill:none}.ah{marker-end:url(#ar)}.dash{stroke-dasharray:6 4}.panel{fill:#fafafa;stroke:#94a3b8;stroke-width:1.3;stroke-dasharray:7 5}.frozen{fill:#f1f5f9;stroke:#475569;stroke-width:1.5}.go{fill:#f5f3ff;stroke:#7c3aed;stroke-width:1.5}.learn{fill:#eff6ff;stroke:#2563eb;stroke-width:1.5}.reader{fill:#fff7ed;stroke:#ea580c;stroke-width:1.5}.head{fill:#ecfdf5;stroke:#059669;stroke-width:1.5}.out{fill:#fefce8;stroke:#ca8a04;stroke-width:1.5}.train{fill:#fef2f2;stroke:#dc2626;stroke-width:1.5}</style>
+<rect width="1500" height="1915" fill="white"/>
+<text x="40" y="38" class="title" text-anchor="start">ContVAR PairedGODecoder — end-to-end data flow</text>
+<text x="40" y="62" class="sub" text-anchor="start">B = batch · S = number of scale tokens (default phase1: S=2, mut + global) · width D=128 · 4 attention heads (32-D) · class order 0=LOF, 1=GOF, 2=NEUTRAL</text>
+<rect x="40" y="76" width="16" height="12" rx="3" class="frozen"/>
+<text x="62" y="87" class="note" text-anchor="start">frozen input</text>
+<rect x="164" y="76" width="16" height="12" rx="3" class="go"/>
+<text x="186" y="87" class="note" text-anchor="start">GO query</text>
+<rect x="260" y="76" width="16" height="12" rx="3" class="learn"/>
+<text x="282" y="87" class="note" text-anchor="start">learned adapter</text>
+<rect x="405" y="76" width="16" height="12" rx="3" class="reader"/>
+<text x="427" y="87" class="note" text-anchor="start">GOReader (shared)</text>
+<rect x="564" y="76" width="16" height="12" rx="3" class="head"/>
+<text x="586" y="87" class="note" text-anchor="start">fusion / head</text>
+<rect x="695" y="76" width="16" height="12" rx="3" class="out"/>
+<text x="717" y="87" class="note" text-anchor="start">output</text>
+<rect x="777" y="76" width="16" height="12" rx="3" class="train"/>
+<text x="799" y="87" class="note" text-anchor="start">training</text>
+<rect x="40" y="136" width="250" height="92" rx="9" class="frozen"/>
+<text x="165.0" y="159.0" class="b" text-anchor="middle">WT mut</text>
+<text x="165.0" y="177.0" class="t" text-anchor="middle">[B,1280] float32</text>
+<text x="165.0" y="195.0" class="t" text-anchor="middle">key: {protein_id}_{pos}</text>
+<text x="165.0" y="213.0" class="t" text-anchor="middle">phase3_seq_phase1_local.h5</text>
+<rect x="310" y="136" width="250" height="92" rx="9" class="frozen"/>
+<text x="435.0" y="159.0" class="b" text-anchor="middle">WT global</text>
+<text x="435.0" y="177.0" class="t" text-anchor="middle">[B,1280] float32</text>
+<text x="435.0" y="195.0" class="t" text-anchor="middle">key: {protein_id}</text>
+<text x="435.0" y="213.0" class="t" text-anchor="middle">phase3_seq_phase1_global.h5</text>
+<rect x="610" y="136" width="280" height="92" rx="9" class="go"/>
+<text x="750.0" y="159.0" class="b" text-anchor="middle">GO term (matched_go_id)</text>
+<text x="750.0" y="177.0" class="t" text-anchor="middle">Anc2vec table lookup</text>
+<text x="750.0" y="195.0" class="t" text-anchor="middle">[B,200]  (numeric go_idx is NOT used)</text>
+<text x="750.0" y="213.0" class="t" text-anchor="middle">go_terms_embeddings_anc2vec.npz</text>
+<rect x="940" y="136" width="250" height="92" rx="9" class="frozen"/>
+<text x="1065.0" y="159.0" class="b" text-anchor="middle">VAR mut</text>
+<text x="1065.0" y="177.0" class="t" text-anchor="middle">[B,1280] float32</text>
+<text x="1065.0" y="195.0" class="t" text-anchor="middle">key: {protein_id}_{snp}</text>
+<text x="1065.0" y="213.0" class="t" text-anchor="middle">phase3_seq_phase1_local.h5</text>
+<rect x="1210" y="136" width="250" height="92" rx="9" class="frozen"/>
+<text x="1335.0" y="159.0" class="b" text-anchor="middle">VAR global</text>
+<text x="1335.0" y="177.0" class="t" text-anchor="middle">[B,1280] float32</text>
+<text x="1335.0" y="195.0" class="t" text-anchor="middle">key: {protein_id}_{snp}</text>
+<text x="1335.0" y="213.0" class="t" text-anchor="middle">phase3_seq_phase1_global.h5</text>
+<rect x="40" y="292" width="250" height="84" rx="9" class="learn"/>
+<text x="165.0" y="311.0" class="b" text-anchor="middle">adapter[mut]</text>
+<text x="165.0" y="329.0" class="t" text-anchor="middle">LayerNorm(1280) → Linear(1280→128)</text>
+<text x="165.0" y="347.0" class="t" text-anchor="middle">→ GELU   + types[0]</text>
+<text x="165.0" y="365.0" class="t" text-anchor="middle">→ [B,128]</text>
+<rect x="310" y="292" width="250" height="84" rx="9" class="learn"/>
+<text x="435.0" y="311.0" class="b" text-anchor="middle">adapter[global]</text>
+<text x="435.0" y="329.0" class="t" text-anchor="middle">LayerNorm(1280) → Linear(1280→128)</text>
+<text x="435.0" y="347.0" class="t" text-anchor="middle">→ GELU   + types[1]</text>
+<text x="435.0" y="365.0" class="t" text-anchor="middle">→ [B,128]</text>
+<rect x="610" y="292" width="280" height="84" rx="9" class="go"/>
+<text x="750.0" y="320.0" class="b" text-anchor="middle">go_adapter</text>
+<text x="750.0" y="338.0" class="t" text-anchor="middle">LayerNorm(200) → Linear(200→128) → GELU</text>
+<text x="750.0" y="356.0" class="t" text-anchor="middle">q = GO query   [B,128]</text>
+<rect x="940" y="292" width="250" height="84" rx="9" class="learn"/>
+<text x="1065.0" y="311.0" class="b" text-anchor="middle">adapter[mut]  (same weights as WT)</text>
+<text x="1065.0" y="329.0" class="t" text-anchor="middle">LayerNorm(1280) → Linear(1280→128)</text>
+<text x="1065.0" y="347.0" class="t" text-anchor="middle">→ GELU   + types[0]</text>
+<text x="1065.0" y="365.0" class="t" text-anchor="middle">→ [B,128]</text>
+<rect x="1210" y="292" width="250" height="84" rx="9" class="learn"/>
+<text x="1335.0" y="311.0" class="b" text-anchor="middle">adapter[global]  (same as WT)</text>
+<text x="1335.0" y="329.0" class="t" text-anchor="middle">LayerNorm(1280) → Linear(1280→128)</text>
+<text x="1335.0" y="347.0" class="t" text-anchor="middle">→ GELU   + types[1]</text>
+<text x="1335.0" y="365.0" class="t" text-anchor="middle">→ [B,128]</text>
+<path d="M165,228 L165,292" class="ln ah"/>
+<path d="M435,228 L435,292" class="ln ah"/>
+<path d="M750,228 L750,292" class="ln ah"/>
+<path d="M1065,228 L1065,292" class="ln ah"/>
+<path d="M1335,228 L1335,292" class="ln ah"/>
+<rect x="40" y="404" width="520" height="62" rx="9" class="learn"/>
+<text x="300.0" y="421.0" class="b" text-anchor="middle">memory_wt   [B, S, 128]</text>
+<text x="300.0" y="439.0" class="t" text-anchor="middle">token_i = adapter_i(x_i) + types[i]   (S tokens, NOT a residue sequence)</text>
+<text x="300.0" y="457.0" class="t" text-anchor="middle">available [B,S] bool → key_padding_mask (missing scale is ignored)</text>
+<rect x="940" y="404" width="520" height="62" rx="9" class="learn"/>
+<text x="1200.0" y="421.0" class="b" text-anchor="middle">memory_var   [B, S, 128]</text>
+<text x="1200.0" y="439.0" class="t" text-anchor="middle">token_i = adapter_i(x_i) + types[i]   (S tokens, NOT a residue sequence)</text>
+<text x="1200.0" y="457.0" class="t" text-anchor="middle">available [B,S] bool → key_padding_mask (missing scale is ignored)</text>
+<path d="M165,376 L165,404" class="ln ah"/>
+<path d="M435,376 L435,404" class="ln ah"/>
+<path d="M1065,376 L1065,404" class="ln ah"/>
+<path d="M1335,376 L1335,404" class="ln ah"/>
+<rect x="660" y="390" width="180" height="30" rx="9" class="go"/>
+<text x="750.0" y="409.0" class="b" text-anchor="middle">q  [B,128]</text>
+<path d="M750,376 L750,390" class="ln ah"/>
+<rect x="40" y="514" width="520" height="392" rx="12" class="panel"/>
+<text x="54" y="534" class="ph" text-anchor="start">GOReader call: WT</text>
+<rect x="60" y="548" width="480" height="84" rx="9" class="reader"/>
+<text x="300.0" y="567.0" class="b" text-anchor="middle">① context: TransformerEncoderLayer (pre-norm)</text>
+<text x="300.0" y="585.0" class="t" text-anchor="middle">self-attention 4 heads (S×S) + FFN 128→256→128 (GELU)</text>
+<text x="300.0" y="603.0" class="t" text-anchor="middle">dropout=0 · mask = ~available</text>
+<text x="300.0" y="621.0" class="t" text-anchor="middle">[B,S,128] → [B,S,128]</text>
+<rect x="60" y="658" width="480" height="72" rx="9" class="reader"/>
+<text x="300.0" y="680.0" class="b" text-anchor="middle">② GO cross-attention: MultiheadAttention(128, 4 heads)</text>
+<text x="300.0" y="698.0" class="t" text-anchor="middle">Q = q [B,1,128]   K = V = contextualized memory [B,S,128]</text>
+<text x="300.0" y="716.0" class="t" text-anchor="middle">read [B,1,128]  +  attention weights a_wt [B,S]</text>
+<rect x="60" y="756" width="480" height="40" rx="9" class="reader"/>
+<text x="300.0" y="780.0" class="b" text-anchor="middle">③ h = LayerNorm₁( q + read )     [B,1,128]</text>
+<rect x="60" y="822" width="480" height="62" rx="9" class="reader"/>
+<text x="300.0" y="848.0" class="b" text-anchor="middle">④ h = LayerNorm₂( h + FFN(h) )   FFN: 128→256→128 (GELU)</text>
+<text x="300.0" y="866.0" class="t" text-anchor="middle">squeeze query axis → h_wt  [B,128]</text>
+<path d="M300,632 L300,658" class="ln ah"/>
+<path d="M300,730 L300,756" class="ln ah"/>
+<path d="M300,796 L300,822" class="ln ah"/>
+<rect x="940" y="514" width="520" height="392" rx="12" class="panel"/>
+<text x="954" y="534" class="ph" text-anchor="start">GOReader call: VAR</text>
+<rect x="960" y="548" width="480" height="84" rx="9" class="reader"/>
+<text x="1200.0" y="567.0" class="b" text-anchor="middle">① context: TransformerEncoderLayer (pre-norm)</text>
+<text x="1200.0" y="585.0" class="t" text-anchor="middle">self-attention 4 heads (S×S) + FFN 128→256→128 (GELU)</text>
+<text x="1200.0" y="603.0" class="t" text-anchor="middle">dropout=0 · mask = ~available</text>
+<text x="1200.0" y="621.0" class="t" text-anchor="middle">[B,S,128] → [B,S,128]</text>
+<rect x="960" y="658" width="480" height="72" rx="9" class="reader"/>
+<text x="1200.0" y="680.0" class="b" text-anchor="middle">② GO cross-attention: MultiheadAttention(128, 4 heads)</text>
+<text x="1200.0" y="698.0" class="t" text-anchor="middle">Q = q [B,1,128]   K = V = contextualized memory [B,S,128]</text>
+<text x="1200.0" y="716.0" class="t" text-anchor="middle">read [B,1,128]  +  attention weights a_var [B,S]</text>
+<rect x="960" y="756" width="480" height="40" rx="9" class="reader"/>
+<text x="1200.0" y="780.0" class="b" text-anchor="middle">③ h = LayerNorm₁( q + read )     [B,1,128]</text>
+<rect x="960" y="822" width="480" height="62" rx="9" class="reader"/>
+<text x="1200.0" y="848.0" class="b" text-anchor="middle">④ h = LayerNorm₂( h + FFN(h) )   FFN: 128→256→128 (GELU)</text>
+<text x="1200.0" y="866.0" class="t" text-anchor="middle">squeeze query axis → h_var  [B,128]</text>
+<path d="M1200,632 L1200,658" class="ln ah"/>
+<path d="M1200,730 L1200,756" class="ln ah"/>
+<path d="M1200,796 L1200,822" class="ln ah"/>
+<path d="M300,466 L300,548" class="ln ah"/>
+<path d="M1200,466 L1200,548" class="ln ah"/>
+<path d="M750,420 L750,930" class="ln"/>
+<path d="M750,694 L540,694" class="ln ah"/>
+<path d="M750,694 L960,694" class="ln ah"/>
+<text x="645" y="688" class="note" text-anchor="middle">Q (query)</text>
+<text x="855" y="688" class="note" text-anchor="middle">Q (query)</text>
+<path d="M750,776 L540,776" class="ln ah"/>
+<path d="M750,776 L960,776" class="ln ah"/>
+<text x="645" y="770" class="note" text-anchor="middle">q (residual)</text>
+<text x="855" y="770" class="note" text-anchor="middle">q (residual)</text>
+<rect x="200" y="958" width="200" height="34" rx="9" class="reader"/>
+<text x="300.0" y="979.0" class="b" text-anchor="middle">h_wt  [B,128]</text>
+<rect x="650" y="958" width="200" height="34" rx="9" class="go"/>
+<text x="750.0" y="979.0" class="b" text-anchor="middle">q  [B,128]</text>
+<rect x="1100" y="958" width="200" height="34" rx="9" class="reader"/>
+<text x="1200.0" y="979.0" class="b" text-anchor="middle">h_var  [B,128]</text>
+<path d="M300,906 L300,958" class="ln ah"/>
+<path d="M1200,906 L1200,958" class="ln ah"/>
+<path d="M750,930 L750,958" class="ln"/>
+<path d="M300,992 L300,1018 L1200,1018" class="ln"/>
+<path d="M750,992 L750,1018" class="ln"/>
+<path d="M1200,992 L1200,1018" class="ln"/>
+<path d="M390,1018 L390,1050" class="ln ah"/>
+<path d="M1110,1018 L1110,1050" class="ln ah"/>
+<text x="750" y="1038" class="note" text-anchor="middle">joint (left)  or  score_difference (right) — only one is active per run</text>
+<rect x="40" y="1050" width="700" height="312" rx="12" class="panel"/>
+<text x="54" y="1070" class="ph" text-anchor="start">pair_mode = joint</text>
+<rect x="190" y="1082" width="400" height="52" rx="9" class="head"/>
+<text x="390.0" y="1103.0" class="b" text-anchor="middle">concat [ h_wt , h_var , q ]</text>
+<text x="390.0" y="1121.0" class="t" text-anchor="middle">[B, 384]</text>
+<rect x="190" y="1158" width="400" height="68" rx="9" class="head"/>
+<text x="390.0" y="1187.0" class="b" text-anchor="middle">fusion: Linear(384→128) → LayerNorm → GELU → Dropout(0.1)</text>
+<text x="390.0" y="1205.0" class="t" text-anchor="middle">h  [B,128]</text>
+<path d="M390,1134 L390,1158" class="ln ah"/>
+<rect x="60" y="1252" width="320" height="84" rx="9" class="head"/>
+<text x="220.0" y="1280.0" class="b" text-anchor="middle">head = multiclass</text>
+<text x="220.0" y="1298.0" class="t" text-anchor="middle">class_head: Linear(128→3)</text>
+<text x="220.0" y="1316.0" class="t" text-anchor="middle">logits [B,3] = (LOF, GOF, NEUTRAL)</text>
+<rect x="400" y="1252" width="320" height="84" rx="9" class="head"/>
+<text x="560.0" y="1280.0" class="b" text-anchor="middle">head = parallel</text>
+<text x="560.0" y="1298.0" class="t" text-anchor="middle">lof_head Linear(128→1) · gof_head Linear(128→1)</text>
+<text x="560.0" y="1316.0" class="t" text-anchor="middle">logits [B,2] = (LOF, GOF)</text>
+<path d="M390,1226 L390,1239 L220,1239 L220,1252" class="ln ah"/>
+<path d="M390,1226 L390,1239 L560,1239 L560,1252" class="ln ah"/>
+<rect x="760" y="1050" width="700" height="312" rx="12" class="panel"/>
+<text x="774" y="1070" class="ph" text-anchor="start">pair_mode = score_difference</text>
+<rect x="780" y="1086" width="315" height="44" rx="9" class="head"/>
+<text x="937.5" y="1112.0" class="b" text-anchor="middle">concat [ h_wt , q ]   [B,256]</text>
+<rect x="1125" y="1086" width="315" height="44" rx="9" class="head"/>
+<text x="1282.5" y="1112.0" class="b" text-anchor="middle">concat [ h_var , q ]   [B,256]</text>
+<path d="M1110,1050 L1110,1068" class="ln"/>
+<path d="M937,1068 L1282,1068" class="ln"/>
+<path d="M937,1068 L937,1086" class="ln ah"/>
+<path d="M1282,1068 L1282,1086" class="ln ah"/>
+<rect x="780" y="1150" width="315" height="68" rx="9" class="head"/>
+<text x="937.5" y="1170.0" class="b" text-anchor="middle">f: Linear(256→128) → LayerNorm → GELU</text>
+<text x="937.5" y="1188.0" class="t" text-anchor="middle">→ Linear(128→K)  (NO dropout)</text>
+<text x="937.5" y="1206.0" class="t" text-anchor="middle">s_wt  [B,K]</text>
+<rect x="1125" y="1150" width="315" height="68" rx="9" class="head"/>
+<text x="1282.5" y="1170.0" class="b" text-anchor="middle">f: same weights (shared scorer)</text>
+<text x="1282.5" y="1188.0" class="t" text-anchor="middle">K=1 (multiclass) · K=2 (parallel)</text>
+<text x="1282.5" y="1206.0" class="t" text-anchor="middle">s_var  [B,K]</text>
+<path d="M937,1130 L937,1150" class="ln ah"/>
+<path d="M1282,1130 L1282,1150" class="ln ah"/>
+<rect x="870" y="1234" width="480" height="34" rx="9" class="head"/>
+<text x="1110.0" y="1255.0" class="b" text-anchor="middle">δ = s_var − s_wt    (score difference, NOT embedding difference)</text>
+<path d="M937,1218 L990,1234" class="ln ah"/>
+<path d="M1282,1218 L1230,1234" class="ln ah"/>
+<rect x="780" y="1300" width="315" height="52" rx="9" class="head"/>
+<text x="937.5" y="1321.0" class="t" text-anchor="middle">multiclass (K=1):  logits =</text>
+<text x="937.5" y="1339.0" class="t" text-anchor="middle">[ −δ , +δ , b − softplus(a)·|δ| ]   a, b learned</text>
+<rect x="1125" y="1300" width="315" height="52" rx="9" class="head"/>
+<text x="1282.5" y="1321.0" class="t" text-anchor="middle">parallel (K=2):  logits =</text>
+<text x="1282.5" y="1339.0" class="t" text-anchor="middle">[ −δ_LOF − r , +δ_GOF − r ]   r = softplus(raw_radius)</text>
+<path d="M1010,1268 L1010,1284 L937,1284 L937,1300" class="ln ah"/>
+<path d="M1210,1268 L1210,1284 L1282,1284 L1282,1300" class="ln ah"/>
+<path d="M220,1336 L220,1410" class="ln"/>
+<path d="M560,1336 L560,1410" class="ln"/>
+<path d="M937,1352 L937,1410" class="ln"/>
+<path d="M1282,1352 L1282,1410" class="ln"/>
+<path d="M220,1410 L1282,1410" class="ln"/>
+<text x="750" y="1404" class="note" text-anchor="middle">logits  ([B,3] or [B,2])</text>
+<path d="M540,1410 L540,1436" class="ln ah"/>
+<path d="M960,1410 L960,1436" class="ln ah"/>
+<rect x="300" y="1436" width="480" height="96" rx="9" class="out"/>
+<text x="540.0" y="1470.0" class="b" text-anchor="middle">head = multiclass  (single softmax)</text>
+<text x="540.0" y="1488.0" class="t" text-anchor="middle">scores = softmax(logits)   [B,3]</text>
+<text x="540.0" y="1506.0" class="t" text-anchor="middle">prediction = argmax(scores)   → 0=LOF · 1=GOF · 2=NEUTRAL</text>
+<rect x="820" y="1436" width="480" height="96" rx="9" class="out"/>
+<text x="1060.0" y="1461.0" class="b" text-anchor="middle">head = parallel  (two independent sigmoids, fixed 0.5 cutoff)</text>
+<text x="1060.0" y="1479.0" class="t" text-anchor="middle">p = sigmoid(logits)  [B,2];  scores = [p_LOF, p_GOF, 1 − max(p)]</text>
+<text x="1060.0" y="1497.0" class="t" text-anchor="middle">max(p) ≥ 0.5 → argmax(p) (if both positive, the larger wins)</text>
+<text x="1060.0" y="1515.0" class="t" text-anchor="middle">both &lt; 0.5 → NEUTRAL</text>
+<path d="M540,1532 L540,1574" class="ln ah"/>
+<path d="M1060,1532 L1060,1574" class="ln ah"/>
+<rect x="40" y="1574" width="1420" height="92" rx="9" class="out"/>
+<text x="750.0" y="1597.0" class="t" text-anchor="middle">logits [B,3|2]  ·  scores [B,3]  ·  prediction [B]  (LOF / GOF / NEUTRAL)</text>
+<text x="750.0" y="1615.0" class="t" text-anchor="middle">d = logit_GOF − logit_LOF  [B] (signed direction contrast)   ·   direction_index = scores_GOF − scores_LOF  [B]</text>
+<text x="750.0" y="1633.0" class="t" text-anchor="middle">side_scores = {wt: s_wt, var: s_var, var_minus_wt: δ}  (score_difference only; None for joint)</text>
+<text x="750.0" y="1651.0" class="t" text-anchor="middle">attention = {wt: a_wt [B,S], var: a_var [B,S]}  (GOReader cross-attention weights: which scale token the GO query attended to)</text>
+<rect x="40" y="1718" width="460" height="104" rx="9" class="train"/>
+<text x="270.0" y="1747.0" class="b" text-anchor="middle">classification_loss</text>
+<text x="270.0" y="1765.0" class="t" text-anchor="middle">multiclass: CrossEntropy(logits, label)  (--balance: class_weight)</text>
+<text x="270.0" y="1783.0" class="t" text-anchor="middle">parallel: BCEWithLogits(logits, [LOF, GOF] targets)  (pos_weight)</text>
+<text x="270.0" y="1801.0" class="t" text-anchor="middle">every sample supervises both heads (NEUTRAL = (0,0))</text>
+<rect x="520" y="1718" width="460" height="104" rx="9" class="train"/>
+<text x="750.0" y="1747.0" class="b" text-anchor="middle">reverse_loss  (optional: λ&gt;0 and joint only)</text>
+<text x="750.0" y="1765.0" class="t" text-anchor="middle">forward-pass d  and  WT↔VAR-swapped pass d_rev</text>
+<text x="750.0" y="1783.0" class="t" text-anchor="middle">L_rev = mean( (d + d_rev)² )</text>
+<text x="750.0" y="1801.0" class="t" text-anchor="middle">deterministic (dropout off); structurally zero for score_difference</text>
+<rect x="1000" y="1718" width="460" height="104" rx="9" class="train"/>
+<text x="1230.0" y="1747.0" class="b" text-anchor="middle">L = L_cls + λ_reverse · L_rev  →  AdamW</text>
+<text x="1230.0" y="1765.0" class="t" text-anchor="middle">lr 3e-4 · weight_decay 1e-4 · grad-clip 5.0 · batch 128</text>
+<text x="1230.0" y="1783.0" class="t" text-anchor="middle">max 20 epochs · patience 5</text>
+<text x="1230.0" y="1801.0" class="t" text-anchor="middle">best.pt = highest validation macro-F1; test only AFTER selection</text>
+<path d="M270,1666 L270,1718" class="ln ah"/>
+<path d="M750,1666 L750,1718" class="ln ah"/>
+<path d="M1230,1666 L1230,1718" class="ln ah"/>
+<text x="750" y="1852" class="note" text-anchor="middle">Trainable parameters (phase1, S=2, D=128):  multiclass-joint 674,323 · parallel-joint 674,194 · multiclass-score_difference 657,683 · parallel-score_difference 657,811</text>
+<text x="750" y="1872" class="note" text-anchor="middle">ESM and Anc2vec stay frozen; backprop updates only the adapters, types, GOReader, fusion/scorer and head parameters.</text>
+<text x="750" y="1892" class="note" text-anchor="middle">Source: decoder/new_decoder/model.py (PairedGODecoder, GOReader), data.py, train.py · mut = single residue at the mutation site, global = mean over the first ≤1022 residues · adding phase0/raw via --sources adds 2 extra tokens each (S=4 or 6).</text>
+<text x="40" y="124" class="sec halo" text-anchor="start">① INPUTS — the decoder never runs ESM; it reads cached H5/NPZ features (FeatureStore, read-only)</text>
+<text x="40" y="280" class="sec halo" text-anchor="start">② ADAPTER + TYPE EMBEDDING — one adapter per scale; the same adapter is used for both WT and VAR</text>
+<text x="40" y="500" class="sec halo" text-anchor="start">③ SHARED GOReader — same weights, separate calls (WT and VAR never attend to each other)</text>
+<text x="320" y="942" class="sec halo" text-anchor="start">④ PAIR FUSION (--pair-mode)</text>
+<text x="590" y="1384" class="sec halo" text-anchor="start">⑤ DECISION RULE — depends on head type</text>
+<text x="40" y="1566" class="sec halo" text-anchor="start">⑥ OUTPUT — DecoderOutput dict</text>
+<text x="300" y="1704" class="sec halo" text-anchor="start">⑦ TRAINING — only the decoder learns</text>
+</svg>

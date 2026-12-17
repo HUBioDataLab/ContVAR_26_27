@@ -79,6 +79,7 @@ All extracted embeddings live in `data/embeddings/` and follow a unified key and
 | **Mutation Site (`WT_mut`, `VAR_mut`)** | `phase3_seq_phase1_local.h5` | WT: `{protein_id}_{pos}`<br>VAR: `{protein_id}_{snp}` | `[1280]` (`float32`) | Contextual residue embedding at the exact 1-based mutated position `pos`. |
 | **Local Window (`WT_window`, `VAR_window`)** | `phase3_seq_phase1_window.h5` | WT: `{protein_id}_{pos}`<br>VAR: `{protein_id}_{snp}` | `[33, 1280]` (`float16`) | **Unpooled** local sequence window $[p-16 \dots p+16]$ centered at index `16`. Any smaller window $k' \le 16$ can be sliced via `window[16-k' : 16+k'+1]`. |
 | **Window Padding Mask (`WINDOW_mask`)** | `phase3_seq_phase1_window.h5` | `mask/{key}` | `[33]` (`bool`) | `True` for valid amino acids, `False` for N/C-terminal boundary padding. |
+| **Other ESM sources (optional)** | `phase3_seq_phase0_{global,local}.h5`, `phase3_seq_raw_{global,local}.h5` | same as above | same as above | Same keys and shapes as the phase-1 files, extracted with the Phase 0 backbone or raw ESM-2. Used by `decoder/new_decoder` via `--sources`. |
 | **GO Query (`GO`)** | `go_terms_embeddings_anc2vec.npz` | Looked up by `matched_go_id` | `[200]` (`float32`) | Pretrained Anc2vec embedding of the queried GO term. |
 
 ---

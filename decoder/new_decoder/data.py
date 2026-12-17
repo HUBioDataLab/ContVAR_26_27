@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from functools import lru_cache
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,14 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from .config import DEFAULT_DATA_ROOT, FEATURE_DIM, DataPaths
+from .config import (
+    DEFAULT_DATA_ROOT,
+    DEFAULT_SOURCES,
+    FEATURE_DIM,
+    DataPaths,
+    parse_sources,
+    scale_specs,
+)
 from .go_embeddings import GOEmbeddingTable
 
 
@@ -21,11 +29,36 @@ def go_table(data_root: str | Path = DEFAULT_DATA_ROOT) -> GOEmbeddingTable:
     return GOEmbeddingTable(DataPaths(Path(data_root)).go_embeddings)
 
 
-class FeatureStore:
-    """Own read-only H5 handles and an optional unique-vector CPU cache."""
+def require_prepared_sources(folder: str | Path, sources: Iterable[str]) -> None:
+    """Refuse a cohort prepared without every source the model will read.
 
-    def __init__(self, data_root: str | Path = DEFAULT_DATA_ROOT) -> None:
+    Training on a subset of the prepared sources is allowed: that is how a
+    single-source baseline is run on the intersection cohort.
+    """
+    audit = json.loads((Path(folder) / "audit.json").read_text())
+    prepared = audit.get("sources", list(DEFAULT_SOURCES))
+    missing = [s for s in parse_sources(sources) if s not in prepared]
+    if missing:
+        raise ValueError(
+            f"{folder} was prepared for sources {prepared}; missing {missing}. "
+            "Run prepare with these sources (--sources) and use its output directory."
+        )
+
+
+class FeatureStore:
+    """Own read-only H5 handles and an optional unique-vector CPU cache.
+
+    Each model scale is one (pooled level, ESM source) pair, see ``scale_specs``.
+    """
+
+    def __init__(
+        self,
+        data_root: str | Path = DEFAULT_DATA_ROOT,
+        sources: Iterable[str] = DEFAULT_SOURCES,
+    ) -> None:
         self.paths = DataPaths(Path(data_root))
+        self.sources = parse_sources(sources)
+        self.specs = scale_specs(self.sources)
         self.go = go_table(data_root)
         self.files: dict[str, h5py.File] = {}
         self.memory: dict[tuple[str, str], torch.Tensor] = {}
@@ -39,13 +72,13 @@ class FeatureStore:
     @lru_cache(maxsize=8192)
     def vector(self, scale: str, key: str) -> torch.Tensor:
         """Return one finite, 1280-D vector; missing features are errors."""
-        if scale not in ("mut", "global"):
+        if scale not in self.specs:
             raise ValueError(f"Unsupported pooled scale: {scale}")
         if (scale, key) in self.memory:
             return self.memory[(scale, key)]
         if scale not in self.files:
-            path = self.paths.mutation_h5 if scale == "mut" else self.paths.global_h5
-            self.files[scale] = h5py.File(path, "r")
+            level, source = self.specs[scale]
+            self.files[scale] = h5py.File(self.paths.h5(source, level), "r")
         vector = np.asarray(self.files[scale][key][:], dtype=np.float32)
         if vector.shape != (FEATURE_DIM,) or not np.isfinite(vector).all():
             raise ValueError(f"Invalid {scale} vector {key}")
@@ -54,11 +87,11 @@ class FeatureStore:
     def preload(self, datasets: Iterable[PairDataset]) -> None:
         """Keep unique frozen features in CPU memory; avoid repeated H5 reads."""
         datasets = tuple(datasets)
-        for scale in ("global", "mut"):
+        for scale, (level, _) in self.specs.items():
             keys = set()
             for dataset in datasets:
                 for side in ("wt", "var"):
-                    keys.update(dataset.frame[f"{side}_{scale}_key"])
+                    keys.update(dataset.frame[f"{side}_{level}_key"])
             for key in sorted(keys):
                 self.memory[(scale, key)] = self.vector(scale, key)
             print(f"Loaded {len(keys):,} unique {scale} vectors into CPU memory", flush=True)
@@ -85,6 +118,7 @@ class PairDataset(Dataset):
         seed: int = 42,
         exclude_augmented: bool = False,
         head: str | None = None,
+        sources: Iterable[str] = DEFAULT_SOURCES,
     ) -> None:
         self.path = Path(path)
         self.frame = pd.read_csv(path, sep="\t")
@@ -107,6 +141,10 @@ class PairDataset(Dataset):
         if self.frame.empty:
             raise ValueError(f"Empty dataset: {path}")
         self.store = store
+        # Keys are identical across sources; only the H5 file differs per scale.
+        self.specs = scale_specs(sources)
+        self.scales = tuple(self.specs)
+        self.sources = parse_sources(sources)
         expected = self.frame["label"].map({"LOF": 0, "GOF": 1, "NEUTRAL": 2})
         if expected.isna().any() or not np.array_equal(expected, self.frame["label_idx"]):
             raise ValueError("Expected label order LOF=0, GOF=1, NEUTRAL=2")
@@ -133,14 +171,17 @@ class PairDataset(Dataset):
     def __len__(self) -> int:
         return len(self.frame)
 
+    def side(self, name: str, index: int) -> dict[str, torch.Tensor]:
+        """Feature vector of every scale for one side (``wt`` or ``var``)."""
+        return {
+            scale: self.store.vector(scale, self.keys[f"{name}_{level}_key"][index])
+            for scale, (level, _) in self.specs.items()
+        }
+
     def __getitem__(self, index: int) -> dict[str, Any]:
         return dict(
-            wt={
-                s: self.store.vector(s, self.keys[f"wt_{s}_key"][index]) for s in ("mut", "global")
-            },
-            var={
-                s: self.store.vector(s, self.keys[f"var_{s}_key"][index]) for s in ("mut", "global")
-            },
+            wt=self.side("wt", index),
+            var=self.side("var", index),
             go=self.go[index],
             label=int(self.labels[index]),
             binary_target=torch.from_numpy(self.binary[index]),

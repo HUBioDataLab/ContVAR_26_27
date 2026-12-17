@@ -11,6 +11,15 @@ import pandas as pd
 import pytest
 
 
+SOURCE_SHIFTS = {"phase0": 100.0, "raw": -100.0}
+
+
+@pytest.fixture
+def source_shifts() -> dict[str, float]:
+    """Constant added to the phase1 vectors to build each other source's H5."""
+    return SOURCE_SHIFTS
+
+
 @pytest.fixture
 def native_data(tmp_path: Path) -> dict[str, Path]:
     root = tmp_path / "data"
@@ -74,6 +83,12 @@ def native_data(tmp_path: Path) -> dict[str, Path]:
         with h5py.File(root / f"embeddings/phase3_seq_phase1_{kind}.h5", "w") as handle:
             for key, vector in table.items():
                 handle[key] = vector
+    # Other ESM sources share every key; a constant shift tells the files apart.
+    for source, shift in SOURCE_SHIFTS.items():
+        for kind, table in vectors.items():
+            with h5py.File(root / f"embeddings/phase3_seq_{source}_{kind}.h5", "w") as handle:
+                for key, vector in table.items():
+                    handle[key] = vector + np.float32(shift)
     np.savez(
         root / "embeddings/go_terms_embeddings_anc2vec.npz",
         go_ids=np.array([f"GO:{i+1:07d}" for i in range(3)]),

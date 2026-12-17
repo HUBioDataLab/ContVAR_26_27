@@ -94,6 +94,29 @@ validation/test rows, retains train augmentation and reports exclusions.
 Single-mutation groups with multiple source labels are **retained and reported**.
 Details are in the [data and experiment protocol](docs/PROTOCOL.md).
 
+## Several frozen ESM sources (optional)
+
+By default the decoder reads only the phase-1 features. `--sources` adds
+`phase0` (`phase3_seq_phase0_{global,local}.h5`) and/or `raw`
+(`phase3_seq_raw_{global,local}.h5`); each source becomes extra tokens, see
+[architecture](docs/ARCHITECTURE.md). Prepare once per source set, then train
+with the same set:
+
+```bash
+python -m decoder.new_decoder.prepare_all --sources phase1,raw
+python -m decoder.new_decoder.train --sources phase1,raw \
+  --family hard --head multiclass --pair-mode joint --seed 42 \
+  --out decoder/new_decoder/runs/hard_multiclass_joint_phase1_raw_seed42
+# single-source baseline on the same (intersection) cohort:
+python -m decoder.new_decoder.train --sources phase1 \
+  --data-dir data/prepared/new_decoder_phase1+raw \
+  --family hard --out decoder/new_decoder/runs/hard_phase1_on_phase1_raw_cohort
+```
+
+`suite` and `predict` follow the same rules (`predict` reads the sources from
+the checkpoint). Training with sources the prepared cohort does not cover is
+refused.
+
 ## Train and evaluate
 
 One model, with checkpoint selection on validation:

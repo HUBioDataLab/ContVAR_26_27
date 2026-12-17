@@ -7,11 +7,10 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from .config import DEFAULT_DATA_ROOT
-from .data import FeatureStore, PairDataset
+from .config import DEFAULT_DATA_ROOT, DEFAULT_SOURCES, parse_sources, prepared_dir, scale_specs
+from .data import FeatureStore, PairDataset, require_prepared_sources
 from .evaluation import evaluate
 from .model import load_decoder
-from .prepare import DEFAULT_OUT
 from .train import write_json
 
 
@@ -19,7 +18,11 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p.add_argument("--data-dir", type=Path, default=DEFAULT_OUT)
+    p.add_argument(
+        "--data-dir",
+        type=Path,
+        help="Prepared cohort directory; default depends on the checkpoint's sources",
+    )
     p.add_argument("--family", choices=("easy", "hard"), default="hard")
     p.add_argument("--split", choices=("train", "val", "test"), default="val")
     p.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
@@ -36,16 +39,22 @@ def main() -> None:
         )
     if checkpoint.get("family") != args.family:
         raise ValueError("Checkpoint family differs from the selected easy/hard protocol")
-    store = FeatureStore(args.data_root)
+    sources = parse_sources(checkpoint.get("sources", DEFAULT_SOURCES))
+    if list(checkpoint["model_spec"]["scale_dims"]) != list(scale_specs(sources)):
+        raise ValueError("Checkpoint scales do not match its recorded sources")
+    data_dir = args.data_dir or prepared_dir(sources)
+    store = FeatureStore(args.data_root, sources)
     try:
         if store.go.artifact_sha256 != checkpoint["go_sha256"]:
             raise ValueError("GO embedding artifact differs from training")
         head = checkpoint["model_spec"]["head"]
+        require_prepared_sources(data_dir / head, sources)
         dataset = PairDataset(
-            args.data_dir / head / f"{args.family}_{args.split}.tsv",
+            data_dir / head / f"{args.family}_{args.split}.tsv",
             store,
             exclude_augmented=args.split != "train",
             head=head,
+            sources=sources,
         )
         store.preload([dataset])
         report, predictions = evaluate(

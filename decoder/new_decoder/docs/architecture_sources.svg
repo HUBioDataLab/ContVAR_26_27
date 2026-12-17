@@ -1,0 +1,218 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1290" viewBox="0 0 1500 1290">
+<title>ContVAR multi-source ESM pipeline (phase1 / phase0 / raw → extra tokens)</title>
+<defs><marker id="ar" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#475569"/></marker></defs>
+<style>text{font-family:Arial,Helvetica,sans-serif;fill:#0f172a}.title{font-size:26px;font-weight:bold}.sub{font-size:14px;fill:#334155}.sec{font-size:16px;font-weight:bold;fill:#1e293b}.b{font-size:14px;font-weight:bold}.t{font-size:13px}.note{font-size:12.5px;fill:#475569}.mono{font-size:12px;font-family:monospace}.ln{stroke:#475569;stroke-width:1.7;fill:none}.ah{marker-end:url(#ar)}.dash{stroke-dasharray:6 4}.panel{fill:#fafafa;stroke:#94a3b8;stroke-width:1.3;stroke-dasharray:7 5}.frozen{fill:#f1f5f9;stroke:#475569;stroke-width:1.5}.go{fill:#f5f3ff;stroke:#7c3aed;stroke-width:1.5}.learn{fill:#eff6ff;stroke:#2563eb;stroke-width:1.5}.raw{fill:#ecfeff;stroke:#0891b2;stroke-width:1.5}.reader{fill:#fff7ed;stroke:#ea580c;stroke-width:1.5}.head{fill:#ecfdf5;stroke:#059669;stroke-width:1.5}.out{fill:#fefce8;stroke:#ca8a04;stroke-width:1.5}.warn{fill:#fef2f2;stroke:#dc2626;stroke-width:1.5}.cell{fill:#fff;stroke:#cbd5e1;stroke-width:1}.hdr{fill:#e2e8f0;stroke:#94a3b8;stroke-width:1}</style>
+<rect width="1500" height="1290" fill="white"/>
+<text x="30" y="40" class="title" >ContVAR multi-source ESM pipeline: extraction → preparation → loading → model</text>
+<text x="30" y="66" class="sub" >--sources phase1,raw (example) · each extra source adds EXTRA TOKENS for mut + global (not a wider vector) · B = batch · S = number of tokens · D = 128</text>
+<rect x="1130" y="22" width="26" height="16" rx="4" class="frozen"/>
+<text x="1162" y="35" class="note" >available</text>
+<rect x="1270" y="22" width="26" height="16" rx="4" class="frozen dash"/>
+<text x="1302" y="35" class="note" >not yet extracted</text>
+<rect x="30" y="85" width="1440" height="292" rx="12" class="panel"/>
+<text x="50" y="113" class="sec" >1 · Extraction — GPU server · encoder/sequence_encoder/extract_multiscale_embeddings.py</text>
+<rect x="50" y="135" width="220" height="62" rx="9" class="frozen"/>
+<text x="62" y="156" class="b" >Split TSVs</text>
+<text x="62" y="174" class="note" >--dataset_dir: protein_id, snp</text>
+<rect x="50" y="222" width="220" height="62" rx="9" class="frozen"/>
+<text x="62" y="243" class="b" >uniprot_dict.json</text>
+<text x="62" y="261" class="note" >--sequences_json</text>
+<path d="M270 166 L298 166" class="ln"/>
+<path d="M270 253 L298 253" class="ln"/>
+<path d="M298 166 L298 304" class="ln"/>
+<path d="M298 164 L330 164" class="ln ah"/>
+<rect x="330" y="135" width="380" height="58" rx="9" class="frozen"/>
+<text x="342" y="156" class="b" >Phase 1 backbone (DMS fine-tune)</text>
+<text x="342" y="174" class="note" >--backbone phase1_backbone_best.pt</text>
+<path d="M710 164 L760 164" class="ln ah"/>
+<rect x="760" y="135" width="400" height="58" rx="9" class="frozen"/>
+<text x="772" y="156" class="b" >phase3_seq_phase1_{global,local}.h5</text>
+<text x="772" y="174" class="note" >[1280] float32 · WT: {id}, {id}_{pos} · VAR: {id}_{snp}</text>
+<text x="1180" y="168" class="note" >[available]</text>
+<path d="M298 234 L330 234" class="ln ah"/>
+<rect x="330" y="205" width="380" height="58" rx="9" class="frozen"/>
+<text x="342" y="226" class="b" >Phase 0 backbone (GO pretraining)</text>
+<text x="342" y="244" class="note" >--backbone run_phase_0_…_best.pt (esm_state_dict)</text>
+<path d="M710 234 L760 234" class="ln ah"/>
+<rect x="760" y="205" width="400" height="58" rx="9" class="frozen dash"/>
+<text x="772" y="226" class="b" >phase3_seq_phase0_{global,local}.h5</text>
+<text x="772" y="244" class="note" >[1280] float32 · WT: {id}, {id}_{pos} · VAR: {id}_{snp}</text>
+<text x="1180" y="238" class="note" >[missing] → extract on server</text>
+<path d="M298 304 L330 304" class="ln ah"/>
+<rect x="330" y="275" width="380" height="58" rx="9" class="frozen"/>
+<text x="342" y="296" class="b" >Raw ESM-2 650M (no fine-tuning)</text>
+<text x="342" y="314" class="note" >--allow_raw_esm  (BACKBONE="")</text>
+<path d="M710 304 L760 304" class="ln ah"/>
+<rect x="760" y="275" width="400" height="58" rx="9" class="frozen dash"/>
+<text x="772" y="296" class="b" >phase3_seq_raw_{global,local}.h5</text>
+<text x="772" y="314" class="note" >[1280] float32 · WT: {id}, {id}_{pos} · VAR: {id}_{snp}</text>
+<text x="1180" y="308" class="note" >[missing] → extract on server</text>
+<text x="50" y="355" class="note" >All three runs use the SAME splits + sequences + flags (--center_long_sequences --window_k 16) → keys are identical across sources.  The window H5 (_window.h5) is not needed for this experiment.</text>
+<path d="M960 377 L960 408" class="ln ah"/>
+<rect x="30" y="408" width="1440" height="178" rx="12" class="panel"/>
+<text x="50" y="436" class="sec" >2 · Preparation — python -m decoder.new_decoder.prepare_all --sources phase1,raw</text>
+<rect x="50" y="446" width="340" height="124" rx="9" class="learn"/>
+<text x="62" y="467" class="b" >4 keys per row</text>
+<text x="62" y="485" class="mono" >wt_global_key = {protein}</text>
+<text x="62" y="501" class="mono" >var_global_key = {protein}_{snp}</text>
+<text x="62" y="517" class="mono" >wt_mut_key = {protein}_{pos}</text>
+<text x="62" y="533" class="mono" >var_mut_key = {protein}_{snp}</text>
+<path d="M390 508 L430 508" class="ln ah"/>
+<rect x="430" y="446" width="370" height="124" rx="9" class="warn"/>
+<text x="442" y="467" class="b" >In the H5 of EVERY selected source:</text>
+<text x="442" y="485" class="t" >key exists · shape [1280] · values finite</text>
+<text x="442" y="503" class="t" >valid in all → row is kept</text>
+<text x="442" y="521" class="t" >missing in one → row is EXCLUDED</text>
+<text x="442" y="539" class="note" >(no zero / random fill)</text>
+<path d="M800 508 L840 508" class="ln ah"/>
+<rect x="840" y="446" width="330" height="124" rx="9" class="out"/>
+<text x="852" y="467" class="b" >Intersection cohort (output)</text>
+<text x="852" y="485" class="mono" >data/prepared/new_decoder_phase1+raw/</text>
+<text x="852" y="501" class="mono" >  {multiclass,parallel}/{easy,hard}_*.tsv</text>
+<text x="852" y="517" class="t" >audit.json · manifest.json: sources</text>
+<text x="852" y="535" class="note" >feature_sha256: global, local, global@raw …</text>
+<path d="M1170 508 L1210 508" class="ln ah"/>
+<rect x="1210" y="446" width="240" height="124" rx="9" class="frozen"/>
+<text x="1222" y="467" class="b" >excluded.tsv</text>
+<text x="1222" y="485" class="t" >reason: missing_or_invalid_</text>
+<text x="1222" y="503" class="t" >embedding:var_global_key@raw</text>
+<text x="1222" y="521" class="note" >(records which source lacks the key)</text>
+<path d="M960 586 L960 616" class="ln ah"/>
+<rect x="30" y="616" width="1440" height="222" rx="12" class="panel"/>
+<text x="50" y="644" class="sec" >3 · Loading — FeatureStore + PairDataset (--sources phase1,raw)</text>
+<rect x="50" y="654" width="120" height="26" class="hdr"/>
+<text x="58" y="672" class="b" >scale</text>
+<rect x="170" y="654" width="90" height="26" class="hdr"/>
+<text x="178" y="672" class="b" >level</text>
+<rect x="260" y="654" width="90" height="26" class="hdr"/>
+<text x="268" y="672" class="b" >source</text>
+<rect x="350" y="654" width="330" height="26" class="hdr"/>
+<text x="358" y="672" class="b" >H5 file</text>
+<rect x="680" y="654" width="270" height="26" class="hdr"/>
+<text x="688" y="672" class="b" >key</text>
+<rect x="50" y="680" width="120" height="30" class="cell"/>
+<text x="58" y="700" class="t" >mut</text>
+<rect x="170" y="680" width="90" height="30" class="cell"/>
+<text x="178" y="700" class="t" >mut</text>
+<rect x="260" y="680" width="90" height="30" class="cell"/>
+<text x="268" y="700" class="t" >phase1</text>
+<rect x="350" y="680" width="330" height="30" class="cell"/>
+<text x="358" y="700" class="mono" >phase3_seq_phase1_local.h5</text>
+<rect x="680" y="680" width="270" height="30" class="cell"/>
+<text x="688" y="700" class="mono" >{id}_{pos} / {id}_{snp}</text>
+<rect x="50" y="680" width="6" height="30" class="learn" />
+<rect x="50" y="710" width="120" height="30" class="cell"/>
+<text x="58" y="730" class="t" >global</text>
+<rect x="170" y="710" width="90" height="30" class="cell"/>
+<text x="178" y="730" class="t" >global</text>
+<rect x="260" y="710" width="90" height="30" class="cell"/>
+<text x="268" y="730" class="t" >phase1</text>
+<rect x="350" y="710" width="330" height="30" class="cell"/>
+<text x="358" y="730" class="mono" >phase3_seq_phase1_global.h5</text>
+<rect x="680" y="710" width="270" height="30" class="cell"/>
+<text x="688" y="730" class="mono" >{id} / {id}_{snp}</text>
+<rect x="50" y="710" width="6" height="30" class="learn" />
+<rect x="50" y="740" width="120" height="30" class="cell"/>
+<text x="58" y="760" class="t" >mut_raw</text>
+<rect x="170" y="740" width="90" height="30" class="cell"/>
+<text x="178" y="760" class="t" >mut</text>
+<rect x="260" y="740" width="90" height="30" class="cell"/>
+<text x="268" y="760" class="t" >raw</text>
+<rect x="350" y="740" width="330" height="30" class="cell"/>
+<text x="358" y="760" class="mono" >phase3_seq_raw_local.h5</text>
+<rect x="680" y="740" width="270" height="30" class="cell"/>
+<text x="688" y="760" class="mono" >same key (as above)</text>
+<rect x="50" y="740" width="6" height="30" class="raw" />
+<rect x="50" y="770" width="120" height="30" class="cell"/>
+<text x="58" y="790" class="t" >global_raw</text>
+<rect x="170" y="770" width="90" height="30" class="cell"/>
+<text x="178" y="790" class="t" >global</text>
+<rect x="260" y="770" width="90" height="30" class="cell"/>
+<text x="268" y="790" class="t" >raw</text>
+<rect x="350" y="770" width="330" height="30" class="cell"/>
+<text x="358" y="790" class="mono" >phase3_seq_raw_global.h5</text>
+<rect x="680" y="770" width="270" height="30" class="cell"/>
+<text x="688" y="790" class="mono" >same key (as above)</text>
+<rect x="50" y="770" width="6" height="30" class="raw" />
+<rect x="980" y="654" width="470" height="146" rx="9" class="frozen"/>
+<text x="992" y="675" class="b" >Behavior</text>
+<text x="992" y="693" class="t" >FeatureStore.vector(scale, key): scale → (level, source) → H5</text>
+<text x="992" y="711" class="t" >PairDataset: *_key columns unchanged; one vector per scale</text>
+<text x="992" y="729" class="t" >batch: wt = var = {mut, global, mut_raw, global_raw}, go [B,200]</text>
+<text x="992" y="747" class="t" >require_prepared_sources: training with unprepared sources is refused;</text>
+<text x="992" y="765" class="t" >subsets are allowed (single-source baseline on the intersection cohort)</text>
+<text x="50" y="820" class="note" >phase1 keeps the old names (mut, global): default model, checkpoints and paths are unchanged.</text>
+<path d="M960 838 L960 868" class="ln ah"/>
+<rect x="30" y="868" width="1440" height="392" rx="12" class="panel"/>
+<text x="50" y="896" class="sec" >4 · Model — PairedGODecoder, S = 4 tokens (model.py logic unchanged)</text>
+<text x="50" y="942" class="sec" >WT</text>
+<rect x="110" y="906" width="175" height="62" rx="9" class="learn"/>
+<text x="122" y="927" class="b" >adapter[mut]</text>
+<text x="122" y="945" class="t" >+ types[0] → [B,128]</text>
+<text x="122" y="963" class="note" >source: phase1</text>
+<rect x="300" y="906" width="175" height="62" rx="9" class="learn"/>
+<text x="312" y="927" class="b" >adapter[global]</text>
+<text x="312" y="945" class="t" >+ types[1] → [B,128]</text>
+<text x="312" y="963" class="note" >source: phase1</text>
+<rect x="490" y="906" width="175" height="62" rx="9" class="raw"/>
+<text x="502" y="927" class="b" >adapter[mut_raw]</text>
+<text x="502" y="945" class="t" >+ types[2] → [B,128]</text>
+<text x="502" y="963" class="note" >source: raw</text>
+<rect x="680" y="906" width="175" height="62" rx="9" class="raw"/>
+<text x="692" y="927" class="b" >adapter[global_raw]</text>
+<text x="692" y="945" class="t" >+ types[3] → [B,128]</text>
+<text x="692" y="963" class="note" >source: raw</text>
+<path d="M865 937 L905 937" class="ln ah"/>
+<text x="50" y="1032" class="sec" >VAR</text>
+<rect x="110" y="996" width="175" height="62" rx="9" class="learn"/>
+<text x="122" y="1017" class="b" >adapter[mut]</text>
+<text x="122" y="1035" class="t" >+ types[0] → [B,128]</text>
+<text x="122" y="1053" class="note" >(same weights as WT)</text>
+<rect x="300" y="996" width="175" height="62" rx="9" class="learn"/>
+<text x="312" y="1017" class="b" >adapter[global]</text>
+<text x="312" y="1035" class="t" >+ types[1] → [B,128]</text>
+<text x="312" y="1053" class="note" >(same weights as WT)</text>
+<rect x="490" y="996" width="175" height="62" rx="9" class="raw"/>
+<text x="502" y="1017" class="b" >adapter[mut_raw]</text>
+<text x="502" y="1035" class="t" >+ types[2] → [B,128]</text>
+<text x="502" y="1053" class="note" >(same weights as WT)</text>
+<rect x="680" y="996" width="175" height="62" rx="9" class="raw"/>
+<text x="692" y="1017" class="b" >adapter[global_raw]</text>
+<text x="692" y="1035" class="t" >+ types[3] → [B,128]</text>
+<text x="692" y="1053" class="note" >(same weights as WT)</text>
+<path d="M865 1027 L905 1027" class="ln ah"/>
+<text x="110" y="1090" class="note" >adapter = LayerNorm(1280) → Linear(1280→128) → GELU · token = adapter_i(x_i) + types[i]</text>
+<text x="110" y="1108" class="note" >memory = [B, S=4, 128] · available [B,4] (missing scale is ignored)</text>
+<rect x="905" y="906" width="280" height="152" rx="9" class="reader"/>
+<text x="917" y="927" class="b" >GOReader (shared, called twice)</text>
+<text x="917" y="945" class="t" >1) context self-attention: 4×4</text>
+<text x="917" y="963" class="t" >2) GO cross-attention: 1×4</text>
+<text x="917" y="981" class="t" >   Q = q_GO, K = V = 4 token</text>
+<text x="917" y="999" class="t" >3) LN + FFN → h_wt, h_var [B,128]</text>
+<text x="917" y="1017" class="note" >attention weights a_wt, a_var: [B,4]</text>
+<text x="917" y="1033" class="note" >(shows which source it attends to)</text>
+<rect x="905" y="1078" width="280" height="58" rx="9" class="go"/>
+<text x="917" y="1099" class="b" >GO [B,200] (matched_go_id)</text>
+<text x="917" y="1117" class="t" >go_adapter → q_GO [B,128]</text>
+<path d="M1045 1078 L1045 1060" class="ln ah"/>
+<path d="M1185 982 L1225 982" class="ln ah"/>
+<rect x="1225" y="906" width="225" height="152" rx="9" class="head"/>
+<text x="1237" y="927" class="b" >Fusion + head</text>
+<text x="1237" y="945" class="t" >joint: cat[h_wt, h_var, q]</text>
+<text x="1237" y="963" class="t" >→ Linear 384→128+LN+GELU</text>
+<text x="1237" y="981" class="t" >score_difference: score</text>
+<text x="1237" y="999" class="t" >difference (no embedding diff)</text>
+<text x="1237" y="1017" class="t" >multiclass | parallel</text>
+<path d="M1337 1058 L1337 1090" class="ln ah"/>
+<rect x="1225" y="1090" width="225" height="46" rx="9" class="out"/>
+<text x="1237" y="1111" class="b" >LOF / GOF / NEUTRAL</text>
+<text x="1237" y="1129" class="note" >0 / 1 / 2</text>
+<rect x="50" y="1150" width="690" height="92" rx="9" class="frozen"/>
+<text x="62" y="1171" class="b" >Parameter count (multiclass, joint) — each extra source adds 333,312</text>
+<text x="62" y="1189" class="t" >S=2 (phase1): 674,323   ·   S=4 (phase1,raw): 1,007,635   ·   S=6 (all): 1,340,947</text>
+<text x="62" y="1207" class="note" >(2 adapters × 166,528 + 2 types × 128; GOReader and head are shared, fixed size)</text>
+<rect x="760" y="1150" width="690" height="92" rx="9" class="warn"/>
+<text x="772" y="1171" class="b" >Comparison rule (cohort effect)</text>
+<text x="772" y="1189" class="t" >Changing the source set changes the valid rows → compare on the same cohort:</text>
+<text x="772" y="1207" class="mono" >train --sources phase1 --data-dir data/prepared/new_decoder_phase1+raw</text>
+</svg>

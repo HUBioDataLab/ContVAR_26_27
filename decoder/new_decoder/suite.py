@@ -20,20 +20,23 @@ from .config import (
     DEFAULT_DATA_ROOT,
     DEFAULT_RUNS_DIR,
     add_training_arguments,
+    prepared_dir,
     validate_training_arguments,
 )
 from .data import FeatureStore
 from .evaluation import evaluate
 from .go_embeddings import GOEmbeddingTable
 from .model import load_decoder
-from .prepare import DEFAULT_OUT, sha256_file
+from .prepare import sha256_file
 from .train import load_datasets, train, write_json
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p.add_argument("--data-dir", type=Path, default=DEFAULT_OUT)
+    p.add_argument(
+        "--data-dir", type=Path, help="Prepared cohort directory; default depends on --sources"
+    )
     p.add_argument("--out", type=Path, default=DEFAULT_RUNS_DIR / "full_seed42")
     p.add_argument("--smoke", action="store_true")
     add_training_arguments(p)
@@ -46,12 +49,17 @@ def main() -> None:
         p.error(str(exc))
     if args.smoke:
         args.epochs = 1
+    if args.data_dir is None:
+        args.data_dir = prepared_dir(args.sources)
     args.balance = False
     args.exclude_augmented_train = False
     torch.set_num_threads(args.threads)
     args.out.mkdir(parents=True)
     started = time.monotonic()
     manifest = json.loads((args.data_dir / "manifest.json").read_text())
+    prepared_sources = manifest.get("sources", ["phase1"])
+    if not set(args.sources) <= set(prepared_sources):
+        raise ValueError(f"Prepared cohort has sources {prepared_sources}, not {args.sources}")
     # Pin source files before the first optimizer step; refuse modified tables.
     for family in ("easy", "hard"):
         for split in ("train", "val", "test"):
@@ -62,6 +70,7 @@ def main() -> None:
     plan = dict(
         smoke=args.smoke,
         seed=args.seed,
+        sources=list(args.sources),
         max_epochs=args.epochs,
         patience=args.patience,
         source_layouts={
@@ -81,7 +90,7 @@ def main() -> None:
     write_json(args.out / "plan.json", plan)
     fitted = {}
     for family in ("easy", "hard"):
-        store = FeatureStore(args.data_root)
+        store = FeatureStore(args.data_root, args.sources)
         try:
             args.family = family
             ds = {head: load_datasets(args, head, store) for head in ("parallel", "multiclass")}
@@ -117,7 +126,7 @@ def main() -> None:
     # The test dataset is loaded for the first time after selection is frozen.
     for family, models in fitted.items():
         args.family = family
-        store = FeatureStore(args.data_root)
+        store = FeatureStore(args.data_root, args.sources)
         try:
             ds = {
                 h: load_datasets(args, h, store, ("test",))["test"]

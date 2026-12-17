@@ -18,10 +18,12 @@ from .config import (
     CHECKPOINT_FORMAT,
     DEFAULT_DATA_ROOT,
     DEFAULT_RUNS_DIR,
+    FEATURE_DIM,
     add_training_arguments,
+    prepared_dir,
     validate_training_arguments,
 )
-from .data import FeatureStore, PairDataset, move_batch
+from .data import FeatureStore, PairDataset, move_batch, require_prepared_sources
 from .evaluation import evaluate
 from .go_embeddings import GOEmbeddingTable
 from .model import (
@@ -32,7 +34,6 @@ from .model import (
     load_decoder,
     reverse_loss,
 )
-from .prepare import DEFAULT_OUT
 
 
 def write_json(path: str | Path, value: Any) -> None:
@@ -60,7 +61,9 @@ def train(
         raise FileExistsError(f"Choose a new output directory: {output}")
     output.mkdir(parents=True)
     seed_everything(args.seed)
+    sources = list(datasets["train"].sources)
     model = PairedGODecoder(
+        scale_dims={scale: FEATURE_DIM for scale in datasets["train"].scales},
         go_dim=datasets["train"].store.go.dimension,
         width=args.width,
         heads=args.attention_heads,
@@ -93,6 +96,7 @@ def train(
         )
     record = dict(
         model_spec=model.spec,
+        sources=sources,
         labels=list(LABELS),
         seed=args.seed,
         device=str(device),
@@ -180,6 +184,7 @@ def train(
                 dict(
                     format=CHECKPOINT_FORMAT,
                     model_spec=model.spec,
+                    sources=sources,
                     state_dict={k: v.detach().cpu() for k, v in model.state_dict().items()},
                     labels=list(LABELS),
                     epoch=epoch,
@@ -232,7 +237,11 @@ def train(
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    p.add_argument("--data-dir", type=Path, default=DEFAULT_OUT)
+    p.add_argument(
+        "--data-dir",
+        type=Path,
+        help="Prepared cohort directory; default depends on --sources",
+    )
     p.add_argument("--family", choices=("easy", "hard"), default="hard")
     p.add_argument("--head", choices=("parallel", "multiclass"), default="multiclass")
     p.add_argument("--pair-mode", choices=("joint", "score_difference"), default="joint")
@@ -261,9 +270,11 @@ def main() -> None:
         p.error("--out must be a new directory to preserve previous runs")
     if args.smoke:
         args.epochs = 1
+    if args.data_dir is None:
+        args.data_dir = prepared_dir(args.sources)
     torch.set_num_threads(args.threads)
     device = torch.device(args.device)
-    store = FeatureStore(args.data_root)
+    store = FeatureStore(args.data_root, args.sources)
     try:
         splits = ("train", "val", "test") if args.evaluate_test else ("train", "val")
         experiments = (
@@ -295,6 +306,7 @@ def load_datasets(
 ) -> dict[str, PairDataset]:
     """Load only requested native partitions; keep augmented data out of evaluation."""
     folder = args.data_dir / head
+    require_prepared_sources(folder, args.sources)
     datasets = {}
     for split in splits:
         dataset = PairDataset(
@@ -304,6 +316,7 @@ def load_datasets(
             seed=args.seed,
             exclude_augmented=(split != "train" or args.exclude_augmented_train),
             head=head,
+            sources=args.sources,
         )
         if split != "train" and dataset.frame.augmented.astype(str).str.lower().eq("true").any():
             raise ValueError("Augmented evaluation records are not allowed")

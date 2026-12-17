@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Iterable
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import re
@@ -20,9 +22,16 @@ from .config import (
     DEFAULT_DATA_ROOT,
     DEFAULT_PREPARED_DIR,
     DEFAULT_SOURCE_DIR,
+    DEFAULT_SOURCES,
     FEATURE_DIM,
+    LEVELS,
     MAX_SEQUENCE_LENGTH,
+    SOURCES,
     DataPaths,
+    parse_sources,
+    prepared_dir,
+    scale_name,
+    scale_specs,
 )
 from .data import go_table
 from .sources import read_source_table, resolve_source, sha256_file, source_fingerprint
@@ -39,6 +48,11 @@ def combinatorial_mask(frame: pd.DataFrame) -> pd.Series:
     if not flags.isin(("true", "false")).all():
         raise ValueError("is_combinatorial must explicitly contain True or False")
     return flags.eq("true")
+
+
+def feature_label(level: str, source: str) -> str:
+    """Audit name of an H5; phase1 keeps the historical ``global``/``local`` names."""
+    return ("local" if level == "mut" else "global") + ("" if source == "phase1" else f"@{source}")
 
 
 def overlap(frames: dict[str, pd.DataFrame]) -> dict[str, dict[str, int]]:
@@ -60,10 +74,16 @@ def prepare(
     out: str | Path = DEFAULT_OUT,
     *,
     layout: str = "multiclass",
+    sources: Iterable[str] = DEFAULT_SOURCES,
 ) -> dict[str, Any]:
-    """Filter a source layout without relabeling or repartitioning examples."""
+    """Filter a source layout without relabeling or repartitioning examples.
+
+    A row is kept only if every key exists, finite, in the H5 of every selected
+    ESM source, so the resulting cohort is the intersection over those sources.
+    """
     if layout not in ("parallel", "multiclass"):
         raise ValueError(f"Unsupported training layout: {layout}")
+    sources = parse_sources(sources)
     source, out = resolve_source(source, layout), Path(out)
     paths = DataPaths(Path(data_root))
     if out.exists() and any(out.iterdir()):
@@ -80,9 +100,11 @@ def prepare(
         source=str(source.resolve()),
         source_sha256=source_fingerprint(source, layout),
         go_sha256=table.artifact_sha256,
+        sources=list(sources),
         feature_sha256={
-            "global": sha256_file(paths.global_h5),
-            "local": sha256_file(paths.mutation_h5),
+            feature_label(level, source): sha256_file(paths.h5(source, level))
+            for source in sources
+            for level in LEVELS
         },
         sequences_sha256=sha256_file(paths.sequences_json),
         labels=["LOF", "GOF", "NEUTRAL"],
@@ -91,13 +113,18 @@ def prepare(
         single_mutation_only=True,
         families={},
     )
-    with h5py.File(paths.global_h5, "r") as glob, h5py.File(paths.mutation_h5, "r") as mut:
-        caches = {"global": {}, "mut": {}}
+    with ExitStack() as stack:
+        specs = scale_specs(sources)
+        handles = {
+            scale: stack.enter_context(h5py.File(paths.h5(source, level), "r"))
+            for scale, (level, source) in specs.items()
+        }
+        caches: dict[str, dict[str, bool]] = {scale: {} for scale in specs}
 
         def valid(scale: str, key: str) -> bool:
             cache = caches[scale]
             if key not in cache:
-                handle = mut if scale == "mut" else glob
+                handle = handles[scale]
                 if key not in handle:
                     cache[key] = False
                 else:
@@ -158,9 +185,13 @@ def prepare(
                                 var_mut_key=variant,
                             )
                             bad = [
-                                name
+                                name if source == "phase1" else f"{name}@{source}"
                                 for name, key in keys.items()
-                                if not valid("mut" if "_mut_" in name else "global", key)
+                                for source in sources
+                                if not valid(
+                                    scale_name("mut" if "_mut_" in name else "global", source),
+                                    key,
+                                )
                             ]
                             if bad:
                                 reason = "missing_or_invalid_embedding:" + ",".join(bad)
@@ -270,9 +301,21 @@ def main() -> None:
         help="Native split root, layout directory, or layout ZIP",
     )
     p.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    p.add_argument(
+        "--sources",
+        type=parse_sources,
+        default=DEFAULT_SOURCES,
+        help="ESM sources every row must have features for: " + ", ".join(SOURCES),
+    )
     p.add_argument("--out", type=Path)
     args = p.parse_args()
-    prepare(args.source, args.data_root, args.out or DEFAULT_OUT / args.layout, layout=args.layout)
+    prepare(
+        args.source,
+        args.data_root,
+        args.out or prepared_dir(args.sources) / args.layout,
+        layout=args.layout,
+        sources=args.sources,
+    )
 
 
 if __name__ == "__main__":

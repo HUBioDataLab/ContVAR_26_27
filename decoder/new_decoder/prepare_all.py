@@ -2,13 +2,23 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import json
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from .config import DEFAULT_DATA_ROOT, DEFAULT_PREPARED_DIR, DEFAULT_SOURCE_DIR, FAMILIES, SPLITS
+from .config import (
+    DEFAULT_DATA_ROOT,
+    DEFAULT_SOURCE_DIR,
+    DEFAULT_SOURCES,
+    FAMILIES,
+    SOURCES,
+    SPLITS,
+    parse_sources,
+    prepared_dir,
+)
 from .prepare import KEY, prepare
 from .sources import read_source_table, sha256_file, source_fingerprint
 
@@ -48,15 +58,20 @@ def validate_source_layouts(source: str | Path) -> dict[str, dict[str, bool]]:
 def prepare_all(
     source: str | Path = DEFAULT_SOURCE_DIR,
     data_root: str | Path = DEFAULT_DATA_ROOT,
-    out: str | Path = DEFAULT_PREPARED_DIR,
+    out: str | Path | None = None,
+    sources: Iterable[str] = DEFAULT_SOURCES,
 ) -> dict[str, Any]:
-    """Create both native layouts and pin input and output fingerprints."""
-    source, out = Path(source), Path(out)
+    """Create both native layouts and pin input and output fingerprints.
+
+    ``out`` defaults to the directory belonging to the selected ESM sources.
+    """
+    sources = parse_sources(sources)
+    source, out = Path(source), Path(out if out is not None else prepared_dir(sources))
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"Choose a new prepared directory: {out}")
     checks = validate_source_layouts(source)
     reports = {
-        layout: prepare(source, data_root, out / layout, layout=layout)
+        layout: prepare(source, data_root, out / layout, layout=layout, sources=sources)
         for layout in ("parallel", "multiclass")
     }
     tables = {}
@@ -90,6 +105,7 @@ def prepare_all(
             if counts["protein_id+snp"] or (family == "hard" and counts["protein_id"]):
                 raise ValueError(f"Unexpected split overlap: {family}/{pair}")
     manifest = dict(
+        sources=list(sources),
         source_sha256={
             layout: source_fingerprint(source, layout)
             for layout in ("parallel", "multiclass", "cascade")
@@ -119,9 +135,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE_DIR)
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    parser.add_argument("--out", type=Path, default=DEFAULT_PREPARED_DIR)
+    parser.add_argument(
+        "--sources",
+        type=parse_sources,
+        default=DEFAULT_SOURCES,
+        help="ESM sources every row must have features for: " + ", ".join(SOURCES),
+    )
+    parser.add_argument("--out", type=Path, help="Default depends on --sources")
     args = parser.parse_args()
-    prepare_all(args.source, args.data_root, args.out)
+    prepare_all(args.source, args.data_root, args.out, args.sources)
 
 
 if __name__ == "__main__":

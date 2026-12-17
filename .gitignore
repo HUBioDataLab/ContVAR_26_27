@@ -39,3 +39,6 @@ encoder/graph_encoder/protein_triplets_data/processed/
 
 # Unpublished PDFs (keep proposal.pdf tracked)
 docs/ContVAR_Graph_Paper.pdf
+
+# Claude Code guidance (local)
+CLAUDE.md
