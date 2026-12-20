@@ -2,6 +2,26 @@
 
 Predicts the functional impact of protein variants using a multi-stage training pipeline built on top of ESM-2.
 
+## Active Default Pipeline (Production)
+
+- **Backbone stages extracted by default:** **`esm_raw`**, **`phase0`** (GO pre-training), and **`phase1`** (3-head DMS fine-tuning on the last 8 layers).
+- **Global readout:** **Mean pooling** (default and recommended).
+- **Sequence & local window contract:** **Fixed first 1022 residues** with a **7-residue local window** (`k=3`, centered at index `3`) and boundary masks (see [First1022 inference](FIRST1022_INFERENCE.md)).
+- **Primary extraction entry point (all 3 active stages):**
+  ```bash
+  bash run_encoder_stages_server.sh extract --cuda 6 --batch_size 4 --resume
+  bash run_encoder_stages_server.sh export
+  ```
+  For single-stage Phase 1 inference only, `run_first1022_server.sh mean extract` / `run_extract_server.sh mean` remain available.
+
+## Archived / Disabled-by-Default Experiments
+
+The following experimental branches are kept in the repository for reproducibility, **disabled by default**, and **not** run in the active pipeline:
+
+- **Phase 1 LoRA (`phase1_lora`):** Archived Q/V LoRA experiment documented in [LORA_STAGE_COMPARISON.md](LORA_STAGE_COMPARISON.md). It is excluded from default `--stages` (`esm_raw phase0 phase1`) and only runs if explicitly invoked via `run_lora_stages_server.sh` or `--stages ... phase1_lora`.
+- **Pair-conditioned global attention pooling:** Archived alternative documented in [PAIR_ATTENTION_POOLING.md](PAIR_ATTENTION_POOLING.md). Disabled by default (`mean` pooling is always used unless `GLOBAL_POOLING=pair_attention` is explicitly passed to `run_pair_attention_server.sh`).
+- **Legacy mutation-centered crop repair:** Historical protocol documented in [PAIRED_CROP_REPAIR.md](PAIRED_CROP_REPAIR.md) (`run_phase1_and_extract_v5_server.sh`, `run_repair_paired_server.sh`). Do not use for First1022 runs.
+
 ```
 Raw protein sequences
         │

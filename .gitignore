@@ -33,8 +33,10 @@ data/*
 !data/README.md
 
 # Run Outputs & Checkpoints
-decoder/phase_3_variant_decoder/runs/*.pt
-decoder/phase_3_variant_decoder/runs/*.bak*
+decoder/output/
+decoder/runs/
+encoder/sequence_encoder/0_DMS_substitutions_reference_file.csv
+encoder/sequence_encoder/proteins_2.csv
 encoder/graph_encoder/protein_triplets_data/processed/
 
 # Unpublished PDFs (keep proposal.pdf tracked)

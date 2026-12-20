@@ -1,0 +1,31 @@
+{
+  "model_source": "ContVAR_26_27_v5_three_seed/decoder/new_decoder/contvar_decoder_mf_window7/contvar_mf/model.py",
+  "model_source_commit": "3a7974d",
+  "model_original_sha256": "12ce299a9e848a9282588f4cf5575cd383a6af9229840ec2e9ea405e10f7ba09",
+  "model_copy_sha256": "70345edccc1279b195862ae10423752a27f08d3931037effc9c2b330f1c06ab8",
+  "model_change": "Only replace package-relative LABELS import with the identical tuple; attention/model equations unchanged.",
+  "io_source": "contvar_backbone_vs_heads_mf/experiment.py",
+  "io_original_sha256": "e0c16676aad077aec22c765a29d0c6c630a2cae52549c2aaffb844e6c8314890",
+  "io_functions": [
+    "ConcatMLP",
+    "FeatureStore",
+    "batches",
+    "boolean",
+    "classification_metrics",
+    "evaluate",
+    "fit_normalization",
+    "load_go",
+    "pool_window",
+    "read_vector",
+    "required_keys",
+    "resolve_device",
+    "seed_everything",
+    "select_tables",
+    "sha256",
+    "smoke_subset",
+    "utc_now",
+    "validate_h5",
+    "write_json"
+  ],
+  "io_change": "Extract relevant helpers and allow backbone-only cache format; original selection/pooling/normalization unchanged."
+}
