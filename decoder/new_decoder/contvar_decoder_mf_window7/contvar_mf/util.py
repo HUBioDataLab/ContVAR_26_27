@@ -31,17 +31,25 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def run_conditions(cohorts=("old", "full")):
-    """Apply the same decoder matrix to each feature source and split family."""
+def run_conditions(cohorts=("old", "full"), pair_modes=("joint",), heads=("parallel", "multiclass")):
+    """Apply the decoder condition matrix to each feature source and split family.
+
+    Default protocol uses joint-only (2 cohorts x 2 families x 4 windows x 2 heads = 32 runs/seed).
+    Passing pair_modes=('score_difference', 'joint') reproduces the historical 48-run matrix.
+    """
     result = []
-    basic = [("parallel", "score_difference"), ("multiclass", "score_difference"),
-             ("parallel", "joint"), ("multiclass", "joint")]
+    pair_modes = tuple(pair_modes)
+    heads = tuple(heads)
+    basic = [(h, p) for p in pair_modes for h in heads]
     for cohort in cohorts:
         for phase in ("none", "window"):
             for family in ("easy", "hard"):
-                conditions = [("none", h, p) for h, p in basic] if phase == "none" else (
-                    [("mean", h, p) for h, p in basic] +
-                    [(w, h, "joint") for w in ("pair_mean", "esim") for h in ("parallel", "multiclass")])
+                if phase == "none":
+                    conditions = [("none", h, p) for h, p in basic]
+                else:
+                    conditions = [("mean", h, p) for h, p in basic]
+                    if "joint" in pair_modes:
+                        conditions += [(w, h, "joint") for w in ("pair_mean", "esim") for h in heads]
                 for window_mode, head, pair_mode in conditions:
                     result.append(dict(number=len(result) + 1, cohort=cohort, family=family,
                                        window_mode=window_mode, head=head, pair_mode=pair_mode,

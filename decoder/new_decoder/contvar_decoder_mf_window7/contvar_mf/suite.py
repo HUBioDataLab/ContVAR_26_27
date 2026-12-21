@@ -1,4 +1,4 @@
-"""Run the approved 48 fits, lock validation selections, then evaluate tests."""
+"""Run the joint-only MF/window-7 decoder suite, lock validation selections, then evaluate tests."""
 from __future__ import annotations
 
 import argparse
@@ -31,12 +31,13 @@ def parse_seed(value):
     return seed
 
 
-def output_path(explicit, prepared, is_v5, seed):
+def output_path(explicit, prepared, is_v5, seed, addon_config=None):
     if explicit is not None:
         return explicit.resolve()
+    suffix = f"_addons_{addon_config.fingerprint()}" if addon_config is not None else ""
     if is_v5:
-        return prepared.resolve().with_name(f"{prepared.resolve().name}_seed{seed}")
-    return WORKSPACE / f"results/seed{seed}"
+        return prepared.resolve().with_name(f"{prepared.resolve().name}_seed{seed}{suffix}")
+    return WORKSPACE / f"results/seed{seed}{suffix}"
 
 
 def check_output_directory(output, plan, resume):
@@ -57,7 +58,6 @@ def check_output_directory(output, plan, resume):
 
 @contextmanager
 def output_lock(output):
-    """Lock as a sibling so an output directory is checked before any writes to it."""
     output.parent.mkdir(parents=True, exist_ok=True)
     with (output.parent / f".{output.name}.lock").open("a+b") as stream:
         try:
@@ -131,19 +131,23 @@ def write_baselines(prepared, output, cohorts=("old", "full"), shared_tables=Non
     write_json(output / "baselines.json", results)
 
 
-def paired_common_comparison(models, output, cohorts=("old", "full")):
+def paired_common_comparison(models, output, cohorts=("old", "full"), conditions=None):
     rows = []
     by_config = {}
     for name, result in models.items():
         c = result["condition"]
         by_config[(c["cohort"], c["family"], c["window_mode"], c["head"], c["pair_mode"])] = result
     left_source, right_source = cohorts
+    cond_list = conditions if conditions is not None else [r["condition"] for r in models.values()]
     for family in ("easy", "hard"):
-        for c in run_conditions(cohorts):
+        for c in cond_list:
             if c["cohort"] != left_source or c["family"] != family:
                 continue
+            rkey = (right_source, family, c["window_mode"], c["head"], c["pair_mode"])
+            if rkey not in by_config:
+                continue
             left = by_config[(left_source, family, c["window_mode"], c["head"], c["pair_mode"])]
-            right = by_config[(right_source, family, c["window_mode"], c["head"], c["pair_mode"])]
+            right = by_config[rkey]
             lp = pd.read_csv(output / left["condition"]["name"] / "test_predictions.tsv", sep="\t", keep_default_na=False)
             rp = pd.read_csv(output / right["condition"]["name"] / "test_predictions.tsv", sep="\t", keep_default_na=False)
             lp = lp.loc[lp.common_test.astype(str).str.lower().eq("true")].set_index("common_key").sort_index()
@@ -191,6 +195,8 @@ def main():
     parser.add_argument("--out", type=Path, help="Defaults to a seed-specific directory")
     parser.add_argument("--phase", choices=("all", "fit", "evaluate"), default="all")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--heads", choices=("all", "multiclass", "parallel"), default="all",
+                        help="Filter decoder heads to run (default: 'all' = 32 joint conditions)")
     parser.add_argument("--resume", action="store_true")
     contvar_addons.add_addon_cli_args(parser)
     args = parser.parse_args()
@@ -208,7 +214,12 @@ def main():
     bundle = V5Bundle(args.v5_bundle) if is_v5 else None
     cohorts = ENCODERS if is_v5 else ("old", "full")
     shared_tables = "v5" if is_v5 else None
-    args.out = output_path(args.out, args.prepared, is_v5, args.seed)
+    heads_tuple = ("parallel", "multiclass") if args.heads == "all" else (args.heads,)
+    conditions = run_conditions(cohorts, pair_modes=("joint",), heads=heads_tuple)
+    if addon_config is not None:
+        for cond in conditions:
+            addon_config.validate_condition_compatibility(cond)
+    args.out = output_path(args.out, args.prepared, is_v5, args.seed, addon_config=addon_config)
     settings = {**SETTINGS, "seed": args.seed}
     if bundle is not None and bundle.hashes() != prepared["source_feature_sha256"]:
         raise ValueError("V5 bundle changed since preparation")
@@ -223,12 +234,23 @@ def main():
         source_cohorts=prepared["source_cohorts"], ontology=prepared["ontology"],
         torch_version=str(torch.__version__), numpy_version=np.__version__,
         gpu=torch.cuda.get_device_name(0) if args.device == "cuda" else None)
+    if addon_config is not None:
+        provenance["addons_code_sha256"] = addon_config.addon_code_hashes()
+        provenance["addons_assets_sha256"] = addon_config.asset_hashes()
     plan = dict(format="contvar_mf_window7_v5_suite" if is_v5 else "contvar_mf_window7_suite_v1",
-                settings=settings, device=args.device, conditions=run_conditions(cohorts), provenance=provenance,
+                settings=settings, device=args.device, conditions=conditions, provenance=provenance,
                 test_used_for_selection=False, historical_results_used=False)
     if addon_config is not None:
-        plan["addons"] = dict(fingerprint=addon_config.fingerprint(), config=addon_config.to_dict())
+        plan["addons"] = dict(
+            preset_name=addon_config.raw.get("preset_name", "custom"),
+            fingerprint=addon_config.fingerprint(),
+            active_aux_features=addon_config.active_aux_features(),
+            active_aux_groups=addon_config.active_aux_groups(),
+            pure_aux_only=addon_config.is_pure_aux_only(),
+            config=addon_config.to_dict(),
+        )
         print(f"ADDONS_ENABLED: {addon_config.summary_line()}", flush=True)
+        print(f"ACTIVE_AUX_FEATURES ({addon_config.aux_dim}): {addon_config.active_aux_features()}", flush=True)
     check_output_directory(args.out, plan, args.resume)
     with output_lock(args.out):
         check_output_directory(args.out, plan, args.resume)
@@ -241,46 +263,43 @@ def main():
         run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files)
 
 
-def _prepare_addon_dataset_kwargs(folder, family, split, addon_config, aux_cache, go_index_maps):
-    """Build optional PairDataset kwargs (aux, go_dag_idx, go_pubmed_idx, need_raw_windows) with zero leakage."""
-    if addon_config is None:
-        return {}, None
+def _prepare_addon_dataset_kwargs(folder, family, split, addon_config, aux_cache, persisted_aux_state=None):
+    """Build optional PairDataset kwargs using train-only fitted (or checkpoint-persisted) preprocessing."""
+    if addon_config is None or addon_config.aux_dim == 0:
+        return {}, None, None
     from ._addons_bridge import contvar_addons
-    need_raw_windows = addon_config.modules["window_addon"] == "x6_center_ctx"
     key = (str(folder), family)
     if key not in aux_cache:
         tr_df = pd.read_csv(folder / f"{family}_train.tsv", sep="\t", keep_default_na=False)
         va_df = pd.read_csv(folder / f"{family}_val.tsv", sep="\t", keep_default_na=False)
         te_df = pd.read_csv(folder / f"{family}_test.tsv", sep="\t", keep_default_na=False)
         aux_store = contvar_addons.AuxFeatureStore(addon_config)
-        aux_tr = aux_store.fit_transform_train(tr_df) if addon_config.aux_dim > 0 else None
-        aux_va = aux_store.transform(va_df) if addon_config.aux_dim > 0 else None
-        aux_te = aux_store.transform(te_df) if addon_config.aux_dim > 0 else None
+        cov = {}
+        if persisted_aux_state is not None:
+            aux_store.load_state_dict(persisted_aux_state)
+            aux_tr = aux_store.transform(tr_df)
+            cov["train"] = dict(aux_store.last_coverage_report)
+        else:
+            aux_tr = aux_store.fit_transform_train(tr_df)
+            cov["train"] = dict(aux_store.last_coverage_report)
+        aux_va = aux_store.transform(va_df)
+        cov["val"] = dict(aux_store.last_coverage_report)
+        aux_te = aux_store.transform(te_df)
+        cov["test"] = dict(aux_store.last_coverage_report)
+        state = aux_store.state_dict()
+        print(
+            f"AUX_COVERAGE {family}: "
+            f"train={cov['train']['row_coverage_pct']:.2f}% (missing={cov['train']['missing_keys']}), "
+            f"val={cov['val']['row_coverage_pct']:.2f}% (missing={cov['val']['missing_keys']}), "
+            f"test={cov['test']['row_coverage_pct']:.2f}% (missing={cov['test']['missing_keys']})",
+            flush=True,
+        )
         aux_cache[key] = dict(
             aux={"train": aux_tr, "val": aux_va, "test": aux_te},
-            state=aux_store.state_dict() if addon_config.aux_dim > 0 else None,
-            frames={"train": tr_df, "val": va_df, "test": te_df},
+            state=state,
+            coverage=cov,
         )
-    df = aux_cache[key]["frames"][split]
-    dag_idx = None
-    pb_idx = None
-    if addon_config.modules["go_dag_gnn"]:
-        if "dag" not in go_index_maps:
-            z = np.load(addon_config.assets["go_dag_path"], allow_pickle=False)
-            go_index_maps["dag"] = {str(g): i for i, g in enumerate(z["go_ids"])}
-        dag_idx = np.array([go_index_maps["dag"].get(str(g), -1) for g in df["matched_go_id"]], dtype=np.int64)
-    if addon_config.modules["pubmedbert_gate"]:
-        if "pb" not in go_index_maps:
-            z = np.load(addon_config.assets["pubmedbert_path"], allow_pickle=False)
-            go_index_maps["pb"] = {str(g): i for i, g in enumerate(z["go_ids"])}
-        pb_idx = np.array([go_index_maps["pb"].get(str(g), -1) for g in df["matched_go_id"]], dtype=np.int64)
-    kwargs = dict(
-        aux_array=aux_cache[key]["aux"][split],
-        go_dag_idx=dag_idx,
-        go_pubmed_idx=pb_idx,
-        need_raw_windows=need_raw_windows,
-    )
-    return kwargs, aux_cache[key]["state"]
+    return dict(aux_array=aux_cache[key]["aux"][split]), aux_cache[key]["state"], aux_cache[key]["coverage"]
 
 
 def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
@@ -298,7 +317,7 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
     for name in source_files:
         (snapshot / name).write_bytes((Path(__file__).parent / name).read_bytes())
     legacy_store = None if is_v5 else FeatureStore(args.prepared, args.data)
-    aux_cache, go_index_maps = {}, {}
+    aux_cache, coverage_summary = {}, {}
     fitted = {}
     started = time.monotonic()
     for cohort in cohorts:
@@ -315,18 +334,24 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
             ds_kwargs = {}
             aux_state = None
             for split in ("train", "val"):
-                kw, st = _prepare_addon_dataset_kwargs(folder, condition["family"], split, addon_config, aux_cache, go_index_maps)
+                kw, st, cov = _prepare_addon_dataset_kwargs(
+                    folder, condition["family"], split, addon_config, aux_cache
+                )
                 ds_kwargs[split] = kw
                 if split == "train":
                     aux_state = st
+                    if cov:
+                        coverage_summary[f"{cohort}/{condition['family']}"] = cov
             datasets = {split: PairDataset(folder / f"{condition['family']}_{split}.tsv",
                                            store, condition["window_mode"], **ds_kwargs[split]) for split in ("train", "val")}
             fitted[name] = fit(condition, datasets, torch.device(args.device), destination,
                                settings, provenance, args.resume,
-                               addon_config=addon_config, aux_store_state=aux_state)
+                               addon_config=addon_config, aux_store_state=aux_state, total_runs=total)
             del datasets
             write_json(args.out / "training_progress.json", dict(seed=seed, completed=len(fitted), total=total, models=fitted))
         del store
+    if coverage_summary:
+        write_json(args.out / "aux_coverage.json", coverage_summary)
     if len(fitted) != total:
         raise RuntimeError(f"All {total} fits must finish before test evaluation")
     if any(r["seed"] != seed for r in fitted.values()):
@@ -339,6 +364,8 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
         for family in ("easy", "hard"):
             candidates = [r for r in fitted.values()
                           if r["condition"]["cohort"] == cohort and r["condition"]["family"] == family]
+            if not candidates:
+                continue
             winner = max(candidates, key=lambda r: r["validation"]["macro_f1"])
             selected[f"{cohort}/{family}"] = winner["condition"]["name"]
     lock["best_by_validation"] = selected
@@ -365,32 +392,18 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
             if args.resume and path.exists() and (destination / "test_predictions.tsv").exists():
                 result = json.loads(path.read_text(encoding="utf-8"))
             else:
-                model, checkpoint = load_decoder(destination / "best.pt", args.device, anc2vec_table=store.go)
+                model, checkpoint = load_decoder(destination / "best.pt", args.device)
                 if (checkpoint["provenance"] != provenance or checkpoint["settings"] != settings
                         or checkpoint["seed"] != seed or checkpoint["condition"] != condition):
                     raise ValueError("Checkpoint provenance or settings mismatch")
-                test_kw, _ = _prepare_addon_dataset_kwargs(folder, condition["family"], "test", addon_config, aux_cache, go_index_maps)
+                test_kw, _, _ = _prepare_addon_dataset_kwargs(
+                    folder, condition["family"], "test", addon_config, aux_cache,
+                    persisted_aux_state=checkpoint.get("aux_store_state"),
+                )
                 dataset = PairDataset(folder / f"{condition['family']}_test.tsv", store, condition["window_mode"], **test_kw)
                 loader = DataLoader(dataset, batch_size=settings["batch_size"], num_workers=0,
                                     pin_memory=args.device == "cuda")
-                if addon_config is not None:
-                    from ._addons_bridge import contvar_addons
-                    test, prediction, test_logits = evaluate(model, loader, args.device, return_logits=True)
-                    if addon_config.evaluation["save_logits"]:
-                        np.save(destination / "test_logits.npy", test_logits)
-                    if test_logits.shape[-1] == 3 and (addon_config.evaluation["temperature_scaling"] or addon_config.evaluation["diagnostics"]):
-                        raw_p = contvar_addons.softmax_np(test_logits)
-                        temp = checkpoint.get("temperature")
-                        cal_p = contvar_addons.apply_temperature(test_logits, temp) if temp is not None else raw_p
-                        tr_df = aux_cache[(str(folder), condition["family"])]["frames"]["train"]
-                        diag = contvar_addons.evaluate_full_diagnostics(
-                            cal_p, dataset.labels, dataset.frame, train_frame=tr_df,
-                            raw_probs=raw_p, temperature=temp,
-                        )
-                        write_json(destination / "test_diagnostics.json", diag)
-                        test["addons_diagnostics"] = diag["overall"]
-                else:
-                    test, prediction = evaluate(model, loader, args.device)
+                test, prediction = evaluate(model, loader, args.device)
                 write_predictions(prediction, destination / "test_predictions.tsv", store)
                 if not is_v5:
                     prediction.loc[prediction.common_test.astype(str).str.lower().eq("true")].to_csv(
@@ -403,7 +416,7 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
                   f"common_F1={result['test']['common_test']['macro_f1']:.4f}", flush=True)
         del store
     write_baselines(args.prepared, args.out, cohorts, shared_tables)
-    comparisons = paired_common_comparison(models, args.out, cohorts)
+    comparisons = paired_common_comparison(models, args.out, cohorts, conditions=conditions)
     if is_v5:
         write_v5_results(models, args.out, selected)
     summary = dict(seed=seed, plan=plan, models=models, distinct_training_runs=total,
@@ -412,6 +425,8 @@ def run_suite(args, is_v5, bundle, cohorts, shared_tables, plan, source_files):
                    test_used_for_selection=False, historical_results_used=False,
                    total_training_seconds=sum(r["seconds"] for r in models.values()),
                    current_invocation_seconds=time.monotonic() - started, completed=utc_now())
+    if coverage_summary:
+        summary["aux_coverage"] = coverage_summary
     write_json(args.out / "summary.json", summary)
     print(f"SUITE_COMPLETE: {total} fits, {total} native tests and paired common-test evaluations", flush=True)
 

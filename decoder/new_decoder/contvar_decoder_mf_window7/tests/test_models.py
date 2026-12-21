@@ -115,8 +115,19 @@ def test_no_joint_pair_branch_in_pure_score_difference():
         PairedGODecoder(pair_mode="score_difference", window_mode="esim")
 
 
-def test_only_approved_48_conditions():
+def test_only_approved_32_joint_conditions_by_default():
     plan = run_conditions()
+    assert len(plan) == 32 and len({c["name"] for c in plan}) == 32
+    assert [c["number"] for c in plan] == list(range(1, 33))
+    assert sum(c["window_mode"] == "none" for c in plan) == 8
+    assert sum(c["window_mode"] == "mean" for c in plan) == 8
+    assert sum(c["window_mode"] == "pair_mean" for c in plan) == 8
+    assert sum(c["window_mode"] == "esim" for c in plan) == 8
+    assert all(c["pair_mode"] == "joint" for c in plan)
+
+
+def test_historical_48_conditions_still_supported():
+    plan = run_conditions(pair_modes=("score_difference", "joint"))
     assert len(plan) == 48 and len({c["name"] for c in plan}) == 48
     assert [c["number"] for c in plan] == list(range(1, 49))
     assert sum(c["window_mode"] == "none" for c in plan) == 16

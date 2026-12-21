@@ -1,28 +1,29 @@
-"""Key-indexed Auxiliary Feature Store with dynamic group/per-feature on/off selection.
+"""Profile-invariant, key-indexed Auxiliary Feature Store for aa_chemistry (12 features).
 
-Zero row-alignment fragility: features are looked up by (protein_id, mutations, matched_go_id),
-with automatic fallback to variant-level (protein_id, mutations) for the 27 GO-independent features
-and on-the-fly sequence biophysical computation (15 features) for completely unseen variants.
-
-Zero data leakage:
-  - The 4 DETANGO stability-conservation deconvolution features are ALWAYS fit via Ridge
-    regression strictly on the active run's train split.
-  - Feature standardization (mean/std z-score) is ALWAYS fit strictly on the train split.
+Guarantees:
+  1. Profile invariance: A feature's raw value on row i NEVER changes when individual
+     features are toggled on or off.
+  2. Keyed lookup: Every row is matched by canonical "protein_id|mutations|matched_go_id"
+     (with explicit variant fallback "protein_id|mutations" and deterministic offline
+     aa_chemistry computation tracked in coverage stats).
+  3. Coverage audit: Every split extraction records exact row-hit, fallback-hit, missing-key,
+     and per-group nonzero percentages.
+  4. Train-only fitting: Z-score (mean, std) is fit strictly on train, serialized in
+     state_dict(), and reloaded verbatim for val/test/verify_run.
 """
 from __future__ import annotations
 
 import math
 from pathlib import Path
 import re
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import Ridge
-from sklearn.preprocessing import PolynomialFeatures
 
-from .config import ALL_AUX_FEATURES, AUX_FEATURE_CATALOG, AddonConfig
+from .config import AUX_FEATURE_CATALOG, FEATURE_TO_GROUP, AddonConfig, sha256_file
 
-# --- Exact Biophysical Tables (Grantham 1974, BLOSUM62, Kyte-Doolittle, Charge, Volume) ---
+# --- Exact Biophysical Tables (Grantham 1974, BLOSUM62, Kyte-Doolittle, Charge, Zamyatnin Volume) ---
 _GRANTHAM_C = {
     "A": 0.00, "R": 0.65, "N": 1.33, "D": 1.38, "C": 2.75, "Q": 0.89, "E": 0.92,
     "G": 0.74, "H": 0.58, "I": 0.00, "L": 0.00, "K": 0.33, "M": 0.00, "F": 0.00,
@@ -73,16 +74,19 @@ _BLOSUM62 = [
     [-2,-2,-2,-3,-2,-1,-2,-3, 2,-1,-1,-2,-1, 3,-3,-2,-2, 2, 7,-1],
     [ 0,-3,-3,-3,-1,-2,-2,-3,-3, 3, 1,-2, 1,-1,-2,-2, 0,-3,-1, 4],
 ]
+# Exact mean self-substitution (diagonal) BLOSUM62 score divided by 10: 116 / 20 / 10 = 0.58
+BLOSUM62_SELF_MEAN: float = float(np.mean([_BLOSUM62[i][i] for i in range(len(_AA_ORDER))]) / 10.0)
 _MUT_RE = re.compile(r"^([A-Z])(\d+)([A-Z])$")
+_AA_CHEM_NAMES: tuple[str, ...] = AUX_FEATURE_CATALOG["aa_chemistry"]
 
 
 def _grantham(a: str, b: str) -> float:
     if a not in _GRANTHAM_C or b not in _GRANTHAM_C:
-        return 0.0
+        return 80.0
     dc = _GRANTHAM_C[a] - _GRANTHAM_C[b]
     dp = _GRANTHAM_P[a] - _GRANTHAM_P[b]
     dv = _GRANTHAM_V[a] - _GRANTHAM_V[b]
-    return math.sqrt(1.833 * dc * dc + 0.1018 * dp * dp + 0.000399 * dv * dv)
+    return 50.723 * math.sqrt(1.833 * dc * dc + 0.1018 * dp * dp + 0.000399 * dv * dv)
 
 
 def _blosum(a: str, b: str) -> float:
@@ -91,20 +95,20 @@ def _blosum(a: str, b: str) -> float:
     return 0.0
 
 
-def compute_biophysical_row(mutations_str: str, is_alanine_flag: float | None = None) -> np.ndarray:
-    """Compute the 15 sequence-biophysical features directly from a mutation string (zero external files)."""
+def compute_aa_chemistry_12(mutations_str: str) -> np.ndarray:
+    """Compute the 12 pure amino-acid chemistry features deterministically from mutation string.
+
+    Produces values bit-identical to the aa_chemistry columns of contvar_addons_aux_keyed.npz
+    (zero dependency on protein sequence length, assay type, or external models).
+    """
     subs = [s.strip() for s in str(mutations_str).split(";") if s.strip()]
     g_l, b_l, dc_l, dh_l, dv_l, dp_l = [], [], [], [], [], []
     pro_gly = arom = cys = 0.0
-    pos_l: list[int] = []
-    all_to_ala = True
     for s in subs:
         m = _MUT_RE.match(s)
         if not m:
-            all_to_ala = False
             continue
-        wt, pos_s, mut = m.group(1), m.group(2), m.group(3)
-        pos_l.append(int(pos_s))
+        wt, _, mut = m.group(1), m.group(2), m.group(3)
         g_l.append(_grantham(wt, mut) / 215.0)
         b_l.append(_blosum(wt, mut) / 10.0)
         dc_l.append(_CHARGE.get(mut, 0.0) - _CHARGE.get(wt, 0.0))
@@ -117,218 +121,210 @@ def compute_biophysical_row(mutations_str: str, is_alanine_flag: float | None = 
             arom = 1.0
         if wt == "C" or mut == "C":
             cys = 1.0
-        if mut != "A":
-            all_to_ala = False
 
     if not g_l:
-        return np.zeros((15,), dtype=np.float32)
+        return np.zeros((12,), dtype=np.float32)
 
-    dc = float(np.mean(dc_l))
-    dh = float(np.mean(dh_l))
-    dv = float(np.mean(dv_l))
-    rel_pos = min(1.0, float(np.mean(pos_l)) / 1022.0) if pos_l else 0.5
-    is_ala = float(is_alanine_flag) if is_alanine_flag is not None else (1.0 if all_to_ala else 0.0)
     return np.array([
         float(np.mean(g_l)),
         float(np.mean(b_l)),
-        dc, float(np.mean(np.abs(dc_l))),
-        dh, float(np.mean(np.abs(dh_l))),
-        dv, float(np.mean(np.abs(dv_l))),
+        float(np.mean(dc_l)), float(np.mean(np.abs(dc_l))),
+        float(np.mean(dh_l)), float(np.mean(np.abs(dh_l))),
+        float(np.mean(dv_l)), float(np.mean(np.abs(dv_l))),
         float(np.mean(dp_l)),
         pro_gly, arom, cys,
-        rel_pos,
-        is_ala,
-        math.log1p(len(subs)),
     ], dtype=np.float32)
 
 
 class AuxFeatureStore:
-    """Loads, filters, fits train-only DETANGO & z-score normalization for any DataFrame split."""
+    """Profile-invariant keyed auxiliary feature store with train-only preprocessing & coverage audit."""
 
     def __init__(self, config: AddonConfig) -> None:
         self.config = config
         self.active_features: list[str] = config.active_aux_features()
         self.active_groups: list[str] = config.active_aux_groups()
         self.dim: int = len(self.active_features)
-        self.needs_keyed_asset: bool = any(
-            g != "biophysical" for g in self.active_groups
+        self.offline_chemistry_only: bool = bool(
+            config.assets["allow_offline_chemistry"]
+            and self.active_groups == ["aa_chemistry"]
         )
-        self.needs_detango: bool = "detango" in self.active_groups
+        self.needs_keyed_asset: bool = self.dim > 0 and not self.offline_chemistry_only
 
-        self._asset_names: list[str] = []
-        self._name_to_idx: dict[str, int] = {}
+        self._asset_path: Path | None = None
+        self._asset_sha256: str | None = None
+        self._chem_col_idx: list[int] = []
         self._row_idx: dict[str, int] = {}
         self._row_mat: np.ndarray | None = None
         self._var_idx: dict[str, int] = {}
         self._var_mat: np.ndarray | None = None
 
         # Train-only fitted state (zero val/test leakage)
-        self._detango_poly: PolynomialFeatures | None = None
-        self._detango_reg: Ridge | None = None
         self._mean: np.ndarray | None = None
         self._std: np.ndarray | None = None
+        self.last_coverage_report: dict[str, Any] | None = None
 
         if self.needs_keyed_asset:
-            self._load_keyed_asset(Path(config.assets["aux_keyed_path"]))
+            self._load_keyed_asset(config.resolve_asset_path("aux_keyed_path"))
 
     def _load_keyed_asset(self, path: Path) -> None:
         if not path.is_file():
             raise FileNotFoundError(
                 f"Required auxiliary feature asset not found: {path}\n"
-                f"Active groups requiring this asset: {[g for g in self.active_groups if g != 'biophysical']}\n"
+                f"Active groups requiring this asset: {self.active_groups}\n"
                 f"Fix: pull decoder/contvar_addons/assets/ from Git, or run "
-                f"'python decoder/contvar_addons/build_assets.py', or switch to "
-                f"'--addons-config fast_offline_biophys' (zero external files)."
+                f"'python decoder/contvar_addons/build_assets.py', or set "
+                f"assets.allow_offline_chemistry: on (aa_chemistry only, zero external files)."
             )
-        z = np.load(path, allow_pickle=False)
-        self._asset_names = [str(x) for x in z["feature_names"]]
-        self._name_to_idx = {name: i for i, name in enumerate(self._asset_names)}
-        self._row_mat = z["row_features"].astype(np.float32)
+        self._asset_path = path.resolve()
+        self._asset_sha256 = sha256_file(self._asset_path)
+        z = np.load(self._asset_path, allow_pickle=False)
+        asset_names = [str(x) for x in z["feature_names"]]
+        name_to_idx = {name: i for i, name in enumerate(asset_names)}
+        missing_cols = [f for f in _AA_CHEM_NAMES if f not in name_to_idx]
+        if missing_cols:
+            raise ValueError(f"Aux asset {path} is missing aa_chemistry columns: {missing_cols}")
+        self._chem_col_idx = [name_to_idx[f] for f in _AA_CHEM_NAMES]
+        self._row_mat = z["row_features"][:, self._chem_col_idx].astype(np.float32)
         self._row_idx = {str(k): i for i, k in enumerate(z["row_keys"])}
-        self._var_mat = z["var_features"].astype(np.float32)
+        self._var_mat = z["var_features"][:, self._chem_col_idx].astype(np.float32)
         self._var_idx = {str(k): i for i, k in enumerate(z["var_keys"])}
 
-    def _extract_full39(self, frame: pd.DataFrame) -> np.ndarray:
-        """Extract all 39 split-invariant features for every row in `frame`."""
+    def _extract_aachem12_and_coverage(self, frame: pd.DataFrame) -> tuple[np.ndarray, dict[str, Any]]:
+        """Extract all 12 aa_chemistry features from ONE canonical source + compute coverage audit."""
         n = len(frame)
         mut_col = "mutations" if "mutations" in frame.columns else "snp"
         pids = frame["protein_id"].astype(str).tolist()
         muts = frame[mut_col].astype(str).tolist()
         gos = frame["matched_go_id"].astype(str).tolist()
 
-        if not self.needs_keyed_asset:
-            # Pure offline mode: only biophysical 15 features are needed
-            out = np.zeros((n, 39), dtype=np.float32)
-            is_ala = (
-                frame["is_alanine"].astype(str).str.lower().eq("true").to_numpy(dtype=np.float32)
-                if "is_alanine" in frame.columns
-                else None
-            )
+        if self.offline_chemistry_only:
+            out = np.zeros((n, 12), dtype=np.float32)
             for i, m_str in enumerate(muts):
-                out[i, :15] = compute_biophysical_row(m_str, None if is_ala is None else float(is_ala[i]))
-            return out
+                out[i] = compute_aa_chemistry_12(m_str)
+            cov = {
+                "total_rows": int(n),
+                "source": "offline_aa_chemistry",
+                "exact_row_key_hits": int(n),
+                "variant_fallback_hits": 0,
+                "missing_keys": 0,
+                "row_coverage_pct": 100.0 if n else 0.0,
+                "missing_key_examples": [],
+            }
+            return out, cov
 
         assert self._row_mat is not None and self._var_mat is not None
-        out = np.zeros((n, 39), dtype=np.float32)
-        missing_rows = 0
+        out = np.zeros((n, 12), dtype=np.float32)
+        exact_hits = 0
+        var_hits = 0
+        missing_examples: list[str] = []
+        missing_count = 0
         for i, (pid, m_str, go_id) in enumerate(zip(pids, muts, gos)):
-            k_row = f"{pid}|{m_str.strip()}|{go_id.strip()}"
+            k_row = f"{pid.strip()}|{m_str.strip()}|{go_id.strip()}"
             ri = self._row_idx.get(k_row)
             if ri is not None:
                 out[i] = self._row_mat[ri]
+                exact_hits += 1
                 continue
-            k_var = f"{pid}|{m_str.strip()}"
+            k_var = f"{pid.strip()}|{m_str.strip()}"
             vi = self._var_idx.get(k_var)
             if vi is not None:
-                out[i, :27] = self._var_mat[vi]
+                out[i] = self._var_mat[vi]
+                var_hits += 1
             else:
-                out[i, :15] = compute_biophysical_row(m_str)
-                missing_rows += 1
-        if missing_rows > 0:
-            # Non-fatal informational notice only for brand-new unseen rows
-            pass
-        return out
+                out[i] = compute_aa_chemistry_12(m_str)
+                missing_count += 1
+                if len(missing_examples) < 5:
+                    missing_examples.append(k_row)
 
-    def _fit_detango(self, full39_train: np.ndarray) -> None:
-        """Fit stability -> ESM2_LLR Ridge model strictly on covered train rows."""
-        idx = self._name_to_idx
-        stab_cols = [
-            idx["af_plddt"], idx["af_rsa_proxy_10A"], idx["af_cn_14A"],
-            idx["mpnn_ddg_mean"], idx["mpnn_ddg_min"], idx["mpnn_entropy"], idx["cn_8A_core"],
-        ]
-        cov = (full39_train[:, idx["has_af_struct"]] > 0.5) & (full39_train[:, idx["mpnn_entropy"]] > 0.0)
-        self._detango_poly = PolynomialFeatures(degree=2, include_bias=False)
-        if int(cov.sum()) >= 20:
-            x_tr = self._detango_poly.fit_transform(full39_train[cov][:, stab_cols])
-            y_tr = full39_train[cov, idx["esm2_llr_mean"]]
-            self._detango_reg = Ridge(alpha=10.0).fit(x_tr, y_tr)
-        else:
-            self._detango_reg = None
+        cov = {
+            "total_rows": int(n),
+            "source": str(self._asset_path.name) if self._asset_path else "keyed_asset",
+            "asset_sha256": self._asset_sha256,
+            "exact_row_key_hits": int(exact_hits),
+            "variant_fallback_hits": int(var_hits),
+            "missing_keys": int(missing_count),
+            "row_coverage_pct": round(100.0 * exact_hits / n, 4) if n else 0.0,
+            "variant_or_row_coverage_pct": round(100.0 * (exact_hits + var_hits) / n, 4) if n else 0.0,
+            "missing_key_examples": missing_examples,
+        }
+        return out, cov
 
-    def _transform_detango(self, full39: np.ndarray) -> np.ndarray:
-        n = full39.shape[0]
-        feat = np.zeros((n, 4), dtype=np.float32)
-        if self._detango_reg is None or self._detango_poly is None:
-            return feat
-        idx = self._name_to_idx
-        stab_cols = [
-            idx["af_plddt"], idx["af_rsa_proxy_10A"], idx["af_cn_14A"],
-            idx["mpnn_ddg_mean"], idx["mpnn_ddg_min"], idx["mpnn_entropy"], idx["cn_8A_core"],
-        ]
-        cov = (full39[:, idx["has_af_struct"]] > 0.5) & (full39[:, idx["mpnn_entropy"]] > 0.0)
-        if cov.any():
-            pred_llr = self._detango_reg.predict(self._detango_poly.transform(full39[cov][:, stab_cols]))
-            llr = full39[cov, idx["esm2_llr_mean"]]
-            ddg = full39[cov, idx["mpnn_ddg_mean"]]
-            resid = (llr - pred_llr).astype(np.float32)
-            feat[cov, 0] = resid
-            feat[cov, 1] = np.abs(resid)
-            feat[cov, 2] = np.maximum(0.0, -llr - 0.5) * np.exp(-np.maximum(0.0, -ddg) / 2.0)
-            feat[cov, 3] = np.maximum(0.0, -llr - 0.5) * np.maximum(0.0, -ddg)
-        return feat
-
-    def _select_active(self, full39: np.ndarray, detango4: np.ndarray | None) -> np.ndarray:
+    def _select_active(self, chem12: np.ndarray) -> np.ndarray:
         if self.dim == 0:
-            return np.zeros((full39.shape[0], 0), dtype=np.float32)
-        if self.needs_keyed_asset:
-            name_map = dict(self._name_to_idx)
-        else:
-            name_map = {name: i for i, name in enumerate(AUX_FEATURE_CATALOG["biophysical"])}
-        detango_names = AUX_FEATURE_CATALOG["detango"]
-        cols = []
-        for feat in self.active_features:
-            if feat in detango_names:
-                assert detango4 is not None
-                cols.append(detango4[:, detango_names.index(feat)])
-            else:
-                cols.append(full39[:, name_map[feat]])
+            return np.zeros((chem12.shape[0], 0), dtype=np.float32)
+        name_map = {name: i for i, name in enumerate(_AA_CHEM_NAMES)}
+        cols = [chem12[:, name_map[feat]] for feat in self.active_features]
         return np.stack(cols, axis=1).astype(np.float32)
 
-    def fit_transform_train(self, train_frame: pd.DataFrame) -> np.ndarray:
-        """Fit train-only DETANGO & standardization stats, then return standardized [N, aux_dim] float32."""
+    def _attach_group_nonzero(self, cov: dict[str, Any], raw: np.ndarray) -> dict[str, Any]:
+        per_group: dict[str, float] = {}
+        n = len(raw)
+        for grp in self.active_groups:
+            col_idxs = [i for i, f in enumerate(self.active_features) if FEATURE_TO_GROUP[f] == grp]
+            if col_idxs and n > 0:
+                nz = float(np.mean(np.any(raw[:, col_idxs] != 0.0, axis=1)) * 100.0)
+                per_group[grp] = round(nz, 2)
+        cov["active_dim"] = self.dim
+        cov["active_groups"] = list(self.active_groups)
+        cov["per_group_nonzero_pct"] = per_group
+        return cov
+
+    def extract_raw(self, frame: pd.DataFrame) -> np.ndarray:
+        """Extract raw (unstandardized) [N, aux_dim] matrix for profile-invariance & coverage checks."""
         if self.dim == 0:
+            self.last_coverage_report = {"total_rows": len(frame), "active_dim": 0}
+            return np.zeros((len(frame), 0), dtype=np.float32)
+        chem12, cov = self._extract_aachem12_and_coverage(frame)
+        raw = self._select_active(chem12)
+        self.last_coverage_report = self._attach_group_nonzero(cov, raw)
+        return raw
+
+    def fit_transform_train(self, train_frame: pd.DataFrame) -> np.ndarray:
+        """Fit train-only z-score stats, then return standardized [N, aux_dim] float32."""
+        if self.dim == 0:
+            self.last_coverage_report = {"total_rows": len(train_frame), "active_dim": 0}
             return np.zeros((len(train_frame), 0), dtype=np.float32)
-        full39 = self._extract_full39(train_frame)
-        det4 = None
-        if self.needs_detango:
-            self._fit_detango(full39)
-            det4 = self._transform_detango(full39)
-        raw = self._select_active(full39, det4)
+        raw = self.extract_raw(train_frame)
         self._mean = raw.mean(axis=0, dtype=np.float64).astype(np.float32)
         std = raw.std(axis=0, dtype=np.float64).astype(np.float32)
         self._std = np.where(std < 1e-6, 1.0, std).astype(np.float32)
         return np.clip((raw - self._mean) / self._std, -8.0, 8.0).astype(np.float32)
 
     def transform(self, frame: pd.DataFrame) -> np.ndarray:
-        """Transform val/test DataFrame using train-fitted DETANGO & standardization stats (zero leakage)."""
+        """Transform val/test DataFrame using persisted train-only stats (zero leakage)."""
         if self.dim == 0:
+            self.last_coverage_report = {"total_rows": len(frame), "active_dim": 0}
             return np.zeros((len(frame), 0), dtype=np.float32)
         if self._mean is None or self._std is None:
-            raise RuntimeError("AuxFeatureStore.fit_transform_train() must be called before transform().")
-        full39 = self._extract_full39(frame)
-        det4 = self._transform_detango(full39) if self.needs_detango else None
-        raw = self._select_active(full39, det4)
+            raise RuntimeError(
+                "AuxFeatureStore requires fit_transform_train() or load_state_dict() before transform()."
+            )
+        raw = self.extract_raw(frame)
         return np.clip((raw - self._mean) / self._std, -8.0, 8.0).astype(np.float32)
 
-    def state_dict(self) -> dict[str, object]:
+    @property
+    def mean(self) -> np.ndarray | None:
+        return self._mean
+
+    @property
+    def std(self) -> np.ndarray | None:
+        return self._std
+
+    def state_dict(self) -> dict[str, Any]:
         return {
             "active_features": list(self.active_features),
+            "asset_sha256": self._asset_sha256,
             "mean": None if self._mean is None else self._mean.tolist(),
             "std": None if self._std is None else self._std.tolist(),
-            "detango_coef": None if self._detango_reg is None else self._detango_reg.coef_.tolist(),
-            "detango_intercept": None if self._detango_reg is None else float(self._detango_reg.intercept_),
         }
 
-    def load_state_dict(self, state: dict[str, object]) -> None:
+    def load_state_dict(self, state: dict[str, Any]) -> None:
         if list(state["active_features"]) != self.active_features:
             raise ValueError("AuxFeatureStore checkpoint feature list disagrees with current config")
+        saved_sha = state.get("asset_sha256")
+        if saved_sha is not None and self._asset_sha256 is not None and saved_sha != self._asset_sha256:
+            raise ValueError(
+                f"Aux asset content changed since training (saved={saved_sha[:12]}, current={self._asset_sha256[:12]})"
+            )
         self._mean = None if state["mean"] is None else np.asarray(state["mean"], dtype=np.float32)
         self._std = None if state["std"] is None else np.asarray(state["std"], dtype=np.float32)
-        if state.get("detango_coef") is not None:
-            poly = PolynomialFeatures(degree=2, include_bias=False)
-            poly.fit(np.zeros((2, 7), dtype=np.float32))
-            reg = Ridge(alpha=10.0)
-            reg.coef_ = np.asarray(state["detango_coef"], dtype=np.float64)
-            reg.intercept_ = float(state["detango_intercept"])
-            self._detango_poly = poly
-            self._detango_reg = reg

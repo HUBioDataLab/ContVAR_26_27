@@ -1,78 +1,64 @@
-# ContVAR Modular Addons (`decoder/contvar_addons/`)
+# ContVAR Auxiliary Features (`decoder/contvar_addons/`)
 
-Ekipçe tüm decoder deneylerinde **kod kopyalamadan**, tek bir standart **YAML config + CLI aç-kapa (`on`/`off`)** sistemiyle biyolojik kısıtları, 43 yardımcı özelliği, GO ontoloji grafını (`MF GO-DAG`), `PubMedBERT` tanım kapısını, ek başlıkları (`X6`, `X2`), val-only kalibrasyonu ve `Late Fusion / HistGBDT` hibritini takıp çıkarabilen ortak modüler eklenti kütüphanesidir.
+Mevcut `contvar_decoder_mf_window7` decoder'ı üzerinde **yardımcı (auxiliary) özelliklerin etkisini tek başına ve temiz biçimde ölçebilmek**, her özelliği **katı (fail-fast) açma-kapama kurallarıyla** YAML veya CLI üzerinden kontrol edebilmek ve tüm sonuçları `verify_run.py` ile yeniden doğrulayabilmek için tasarlanmış modüldür.
 
-> **Detaylı sıfırdan anlatım ve satır-satır kod entegrasyonu için:** [user_manual_nihat.md](user_manual_nihat.md)  
-> **43 auxiliary özelliğin birebir formülleri, gerçek `first1022` dağılımları, kapsama yüzdeleri ve bilinen sorunları (concerns) için:** [AUX_FEATURES_REFERENCE.md](AUX_FEATURES_REFERENCE.md)
-
----
-
-## Temel Garanti (Geriye Tam Uyumluluk)
-- Mevcut `contvar_decoder_mf_window7` mimarisine ve varsayılan davranışına **hiç dokunulmaz**.
-- `--addons-config` ve eklenti bayrakları verilmediğinde (veya `off_baseline.yaml` seçildiğinde) tüm saf decoder deneyleri ve mevcut `32/32 pytest` testleri **bit-bit eskisi gibi** çalışır.
-- Gerekli ön-hesaplanmış asset'ler (`assets/*.npz`, ~22 MB toplam) Git'te hazırdır — `git pull` sonrası **ek indirme gerekmez**.
+> **Sıralı Ekip Onayı Kuralı:** Bu dalda yalnızca incelenip test edilen **Grup #1 (`aa_chemistry`, 12 özellik)** aktiftir. Diğer aday gruplar ve onaylanmamış ek modüller codebase'te yer almaz.  
+> **Grup #1 Detaylı Formüller, Kapsama ve Ablasyon Sonuçları:** [GROUP1_AA_CHEMISTRY_PRESENTATION.md](GROUP1_AA_CHEMISTRY_PRESENTATION.md)
 
 ---
 
-## Klasör Haritası
+## Temel Garantiler
 
-| Dosya / Klasör | Görevi |
-|---|---|
-| `configs/off_baseline.yaml` | Tüm eklentiler `off` (saf decoder referansı) |
-| `configs/fast_offline_biophys.yaml` | 0 dış dosya: yalnız 15 biyofiziksel özellik + Simetri + Val-TS |
-| `configs/bio_recommended.yaml` | **Önerilen ana profil:** 39 Aux (`DETANGO off`) + `Aux-FiLM` + `GO-DAG` + Simetri + Val-TS |
-| `configs/full_opt123.yaml` | Tam 43 Aux (`DETANGO on`) + `GO-DAG` + `PubMedBERT` + `X6` + Simetri + EMA + Val-TS |
-| `assets/contvar_addons_aux_keyed.npz` | `(protein_id\|mutations\|matched_go_id)` anahtarlı 39 split-bağımsız özellik (V5 & `first1022` %100 kapsama) |
-| `assets/mf_go_dag.npz` | Resmi 14.001 düğümlü Moleküler Fonksiyon GO-DAG grafı |
-| `assets/go_terms_pubmedbert_mf.npz` | 14.001 MF GO teriminin `float16` PubMedBERT tanım vektörleri |
-| `config.py` | YAML/JSON yükleyici, katı doğrulayıcı, CLI override, `resolved_addons_config.yaml` kaydı |
-| `aux_store.py` | Grup + tekil `on`/`off` dinamik özellik seçici, train-only `DETANGO` & z-score standardizasyon |
-| `modules.py` | `AddonKit` (4 satırlık tak-çıkar arayüz), `AuxFiLMInjector`, saf PyTorch `MFGoDagEncoder`, `PubMedBERTGate`, `X6`, `X2`, `CosineHead` |
-| `losses.py` | `reverse_consistency`, `identity_neutral`, `class_weights`, `label_smoothing`, `focal`, `logit_adjusted`, `mixup`, `ModelEMA` |
-| `calibration.py` & `diagnostics.py` | Val-only Temperature Scaling ($T>0$), `ECE`, `Brier`, `NLL`, `Conf Gap`, `Common/Rare/Unseen GO`, `Multi-GO Kör Oranı` |
-| `fusion.py` | Eğitilmiş run klasörlerini val-only kalibreli `1/N Late Fusion` + `HistGBDT` (`75/25` veya `val_tuned`) hibrit ile birleştiren CLI |
-| `build_assets.py` | `assets/*.npz` dosyalarını ham cache'lerden yeniden üretme script'i |
-| `feature_builders/` | Tüm 43 auxiliary özelliğin, MF GO-DAG'ın ve PubMedBERT GO vektörlerinin ham veriden nasıl üretildiğini gösteren kaynak script'ler (`prepare_*.py`) ve kapsama/sınır belgesi |
-| `tests/test_addons.py` | Tüm eklentiler, dinamik `on`/`off`, sızıntısızlık ve `contvar_mf` entegrasyonu için `pytest` paketi |
+1. **Saf Baseline Eşdeğerliği (`main` `c0b1ec0`):** `--addons-config` ve eklenti bayrakları verilmediğinde (veya `off_baseline` seçildiğinde) `PairedGODecoder` ve eğitim akışı referans `main` commit `c0b1ec0` ile birebir aynı ağırlıkları, ileri geçiş skorlarını ve eğitim adımını üretir.
+2. **Sıfır Sessiz Sihir (Strict Fail-Fast Config):**
+   - `aux_fusion: off` iken herhangi bir grup/özellik açılırsa anında `ValueError` verir.
+   - `aux_fusion: concat | film` iken 0 özellik seçiliyse anında `ValueError` verir.
+   - `enabled: off` ile aynı anda alt özellik `on` verilirse veya bilinmeyen bir anahtar yazılırsa anında `ValueError` verir.
+   - `score_difference` ile auxiliary özellikler birlikte seçilirse anında `ValueError` verir.
+   - YAML ve CLI aynı kuralla çalışır: YAML'da yalnız `delta_charge: on` yazmak grubu otomatik açar; yalnız `aa_chemistry: {enabled: on}` yazmak 12 özelliğin tamamını açar.
+3. **Profil-Bağımsız Özellik Eşlemesi & OS-Bağımsız Parmak İzi:**
+   - Tekil özellikler açılıp kapatıldığında ortak özelliklerin ham değeri asla değişmez; kayıtlar `(protein_id|mutations|matched_go_id)` anahtarıyla eşlenir.
+   - Asset yolları taşınabilir göreli POSIX yolu (`assets/contvar_addons_aux_keyed.npz`) olarak saklanır ve `fingerprint()` yalnızca mantıksal config + dosya içerik SHA-256 hash'ine bağlıdır (Windows/Linux/macOS arasında birebir aynıdır).
+4. **Tam Yeniden Üretilebilirlik & Doğrulama:**
+   - Z-score `(mean, std)` istatistikleri yalnızca `train` split'inde öğrenilir ve checkpoint'e (`aux_store_state`) kaydedilir.
+   - `resolved_addons_config.yaml` doğrudan `load_addon_config()` ile yeniden yüklenebilir ve `contvar_mf.verify_run` kaydedilen skorları birebir doğrular.
 
 ---
 
-## Hızlı Komut Örnekleri
+## Hazır Config Profilleri (`configs/`)
 
-### 1) Mevcut `contvar_mf.suite` ile Aç-Kapa Çalıştırma
+| Profil | Açıklama | Tüm 32 `joint` Koşu (`parallel` + `multiclass`)? |
+|---|---|---|
+| `off_baseline.yaml` | Her şey `off` — saf decoder referansı (`main c0b1ec0` eşdeğeri) | Evet (32 koşu) |
+| `delta_charge_film.yaml` | **Önerilen Tekil Özellik:** Yalnız `delta_charge` (1 özellik) + `Aux-FiLM` | Evet (32 koşu) |
+| `aux_only_film.yaml` | **Tam Grup (FiLM):** `aa_chemistry` (12 özellik) + `Aux-FiLM` | Evet (32 koşu) |
+| `aux_only_concat.yaml` | **Tam Grup (Concat):** `aa_chemistry` (12 özellik) + residual `concat` | Evet (32 koşu) |
+
+---
+
+## Çalıştırma Örnekleri (`decoder/new_decoder/contvar_decoder_mf_window7/` içinden)
+
 ```bat
-:: Saf decoder (her şey kapalı — mevcut komutla birebir aynı)
-python -m contvar_mf.suite --prepared <PREPARED_DIR> --v5-bundle <BUNDLE_DIR> --seed 42
+:: 1) Saf Baseline (32 joint koşu)
+python -m contvar_mf.suite --prepared <PREPARED> --v5-bundle <BUNDLE> --seed 42 --out results/s42_baseline
 
-:: Önerilen biyolojik-kısıtlı profil (39 Aux-FiLM + GO-DAG + Simetri + Val-TS)
-python -m contvar_mf.suite --prepared <PREPARED_DIR> --v5-bundle <BUNDLE_DIR> --seed 42 --addons-config bio_recommended
+:: 2) Yalnız delta_charge + Aux-FiLM (32 joint koşu)
+python -m contvar_mf.suite --prepared <PREPARED> --v5-bundle <BUNDLE> --seed 42 --out results/s42_delta_charge ^
+  --addons-config delta_charge_film
 
-:: Ablasyon: Önerilen profilden sadece AlphaFold grubunu ve GO-DAG'ı kapat
-python -m contvar_mf.suite --prepared <PREPARED_DIR> --v5-bundle <BUNDLE_DIR> --seed 42 ^
-  --addons-config bio_recommended --aux-group alphafold_3d=off --go-dag off
+:: 3) Tüm 12 aa_chemistry + Aux-FiLM (veya CLI ile tekil özellik açma/kapama)
+python -m contvar_mf.suite --prepared <PREPARED> --v5-bundle <BUNDLE> --seed 42 --out results/s42_aachem_film ^
+  --addons-config aux_only_film --aux-feature delta_polarity=off
 
-:: Tekil özellik ablasyonu: Sadece af_rsa_proxy_10A özelliğini kapat
-python -m contvar_mf.suite --prepared <PREPARED_DIR> --v5-bundle <BUNDLE_DIR> --seed 42 ^
-  --addons-config bio_recommended --aux-feature af_rsa_proxy_10A=off
+:: 4) Bağımsız doğrulama
+python -m contvar_mf.verify_run --prepared <PREPARED> --v5-bundle <BUNDLE> --results results/s42_delta_charge
 ```
 
-### 2) Eğitilmiş Run'ları `Late Fusion (1/N)` + `HistGBDT` Hibrit ile Birleştirme
-```bat
-python -m contvar_addons.fusion ^
-  --runs runs/model1 runs/model2 runs/model3 ^
-  --train-tsv prepared/v5/hard_train.tsv ^
-  --val-tsv   prepared/v5/hard_val.tsv ^
-  --test-tsv  prepared/v5/hard_test.tsv ^
-  --go-anc2vec prepared/go_terms_embeddings_anc2vec.npz ^
-  --hybrid on --alpha 0.25 ^
-  --out results/fusion_hybrid.json
-```
+---
 
-### 3) Testleri Çalıştırma
-```bat
-:: Yeni eklenti testleri
-pytest decoder/contvar_addons/tests -q
+## Test Komutu (Repo Kökünden)
 
-:: Mevcut contvar_mf testleri (geriye uyumluluk doğrulaması)
-pytest decoder/new_decoder/contvar_decoder_mf_window7/tests -q
+```bat
+set PYTHONPATH=decoder\new_decoder\contvar_decoder_mf_window7;decoder
+.\.venv\Scripts\python.exe -m pytest decoder\new_decoder\contvar_decoder_mf_window7\tests decoder\contvar_addons\tests -v
 ```

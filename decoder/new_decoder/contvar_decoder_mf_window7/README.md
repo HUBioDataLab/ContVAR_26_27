@@ -9,26 +9,69 @@ her ölçek için TSV'nin verdiği WT/VAR anahtarlarından yapılır. Decoder'a
 combinatorial genotipin encoder tarafından hazırlanmış özetleri, 7 token'lık
 window'u ve maskesi verilir. Encoder'ın site başına verileri pakette yer alır.
 
-Her encoder (`mean` ve `distance`) ve easy/hard split'i için aşağıdaki 12
-decoder koşulu çalıştırılır. İki encoder aynı örnekler ve etiketlerle
-karşılaştırılır. Augmentation sadece train'de tutulur. Eğitim ayarları ve
-validation Macro-F1 ile checkpoint seçimi aşağıdaki protokolü izler.
+Her encoder (`mean` ve `distance`) ve easy/hard split'i için aşağıdaki **8 `joint`
+decoder koşulu** çalıştırılır (toplam **32 koşu / seed**: `2 encoder × 2 split × 4 window × 2 head`).
+`score_difference` yeni koşu matrisinden çıkarılmıştır; ancak tarihsel 48-koşuluk checkpoint,
+`summary.json` ve 3-seed raporları `verify_run`, `report` ve `three_seed_report` tarafından
+okunabilir olarak korunur. İki encoder aynı örnekler ve etiketlerle karşılaştırılır.
+Augmentation sadece train'de tutulur. Eğitim ayarları ve validation Macro-F1 ile checkpoint
+seçimi aşağıdaki protokolü izler.
 
-Bu klasörden çalıştırın. `go-basic.obo` veya `go-basic.json` için daha önce
-kullanılan 2026-07-26 GO Basic yayını kullanılabilir.
+### Güncel 32-Koşuluk `joint` Protokolü
+
+| Window modu | Başlıklar (`pair_mode=joint`) | Encoder × Split başına adet | Toplam (seed başına) |
+|---|---|---:|---:|
+| `none` | `parallel`, `multiclass` | 2 | 8 |
+| `mean` | `parallel`, `multiclass` | 2 | 8 |
+| `pair_mean` | `parallel`, `multiclass` | 2 | 8 |
+| `esim` | `parallel`, `multiclass` | 2 | 8 |
+| **Toplam** | **Tümü `joint`** | **8** | **32** |
+
+### Çalışan Komutlar (Baseline ve Pure `aux-only`)
+
+Bu klasörden (`decoder/new_decoder/contvar_decoder_mf_window7/`) çalıştırın. Gerekli Python
+bağımlılıkları: `torch`, `numpy`, `pandas`, `scikit-learn`, `h5py`, `matplotlib`, `pyyaml`, `pytest`.
+`go-basic.obo` veya `go-basic.json` için 2026-07-26 GO Basic yayını kullanılabilir.
 
 ```bash
+# 0) Veri hazırlama (V5 bundle -> MF window-7)
 python -m contvar_mf.v5 --bundle ../../.. --ontology /path/to/go-basic.obo \
   --out ../../../data/v5_mf_window7
 
+# 1) Saf Baseline (aux kapalı, 32 joint koşu, main c0b1ec0 ile bit-bit eşdeğer)
 python -m contvar_mf.suite --v5-bundle ../../.. --prepared ../../../data/v5_mf_window7 \
-  --out ../../../data/v5_mf_window7_seed42 --device cuda --resume
+  --out ../../../data/v5_mf_window7_seed42_baseline --device cuda --seed 42 --resume
 
+# 2) Pure aux-only — Tekil delta_charge + Aux-FiLM (önerilen sade profil)
+python -m contvar_mf.suite --v5-bundle ../../.. --prepared ../../../data/v5_mf_window7 \
+  --out ../../../data/v5_mf_window7_seed42_delta_charge --device cuda --seed 42 \
+  --addons-config delta_charge_film
+
+# 3) Pure aux-only — Grup 1 aa_chemistry (12 özellik), concat veya Aux-FiLM
+python -m contvar_mf.suite --v5-bundle ../../.. --prepared ../../../data/v5_mf_window7 \
+  --out ../../../data/v5_mf_window7_seed42_aux_concat --device cuda --seed 42 \
+  --addons-config aux_only_concat
+
+python -m contvar_mf.suite --v5-bundle ../../.. --prepared ../../../data/v5_mf_window7 \
+  --out ../../../data/v5_mf_window7_seed42_aux_film --device cuda --seed 42 \
+  --addons-config aux_only_film
+
+# 4) Bağımsız doğrulama ve raporlama (baseline ve aux-only koşuların tamamı için)
 python -m contvar_mf.verify_run --prepared ../../../data/v5_mf_window7 \
-  --results ../../../data/v5_mf_window7_seed42
+  --v5-bundle ../../.. --results ../../../data/v5_mf_window7_seed42_aux_film
 
-python -m contvar_mf.report --results ../../../data/v5_mf_window7_seed42 \
-  --out ../../../data/v5_mf_window7_seed42
+python -m contvar_mf.report --results ../../../data/v5_mf_window7_seed42_aux_film \
+  --out ../../../data/v5_mf_window7_seed42_aux_film
+```
+
+### Test Komutları
+
+```bash
+# Decoder çekirdek + 32-koşu + tarihsel 48-koşu testleri
+PYTHONPATH=".:../.." pytest tests -v
+
+# Modular addons + c0b1ec0 baseline eşdeğerlik + regresyon testleri
+PYTHONPATH=".:../.." pytest ../../contvar_addons/tests -v
 ```
 
 ZIP'ler ve iki ayrı window H5 dosyası aynı bundle dizininde durur. Window
@@ -40,11 +83,12 @@ bir ortamda yeni bir çıktı diziniyle `--device cpu` kullanılabilir. Başarı
 
 ### V5 seed tekrarları
 
-`contvar_mf.suite --seed 43` ve `--seed 44`, V5 çalışmasının tüm 48 koşulunu
-ayrı çıktı dizinlerine yazar. `--out` verilmezse kaynak hazırlık dizininin
-yanında seed'e özgü bir dizin kullanılır. Dolu bir koşu dizini ancak `--resume`
-ve birebir eşleşen planla açılır. Mevcut doğrulanmış seed 42 sonuçları
-`contvar_mf.three_seed_report` için salt okunur girdidir.
+`contvar_mf.suite --seed 43` ve `--seed 44`, V5 çalışmasının tüm 32 `joint` koşulunu
+(veya `--heads multiclass` ile 16 koşuyu) ayrı çıktı dizinlerine yazar. `--out` verilmezse
+kaynak hazırlık dizininin yanında seed'e ve (varsa) addons parmak izine özgü bir dizin kullanılır
+(`_seed43_addons_<fingerprint>`). Dolu bir koşu dizini ancak `--resume` ve birebir eşleşen planla
+(kod + aktif asset SHA-256 dahil) açılır. Mevcut doğrulanmış seed 42 sonuçları (tarihsel 48-koşu
+veya yeni 32-koşu) `contvar_mf.three_seed_report` için salt okunur girdidir.
 
 ### V5 deneysel sınırlılıkları
 

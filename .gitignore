@@ -33,15 +33,23 @@ data/*
 !data/README.md
 
 # Run Outputs & Checkpoints
+results/
 decoder/phase_3_variant_decoder/runs/*.pt
 decoder/phase_3_variant_decoder/runs/*.bak*
 decoder/master_results/
 decoder/third_party/
 encoder/graph_encoder/protein_triplets_data/processed/
 
-# Allow lightweight shared addon assets (~12 MB total) in Git
+# Allow lightweight shared aa_chemistry keyed asset (~1.2 MB) in Git
 !decoder/contvar_addons/assets/
 !decoder/contvar_addons/assets/*.npz
 
 # Unpublished PDFs (keep proposal.pdf tracked)
 docs/ContVAR_Graph_Paper.pdf
+
+# Local experiment notes & draft reports
+ContVAR_Birlikte_Yaptigimiz_Yerel_Deneyler_2026-12-20/
+ContVAR_Yigit_Ari_Ara_Donem_Decoder_Katki_Raporu.md
+ara_rapor_gayem_oran.md
+decoder/contvar_addons/GROUP1_AA_CHEMISTRY_PRESENTATION.md
+

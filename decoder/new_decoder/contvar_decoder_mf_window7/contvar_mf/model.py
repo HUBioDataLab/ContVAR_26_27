@@ -113,13 +113,10 @@ class PairedGODecoder(nn.Module):
         pair, weights = self.local_reader(query, tokens, valid)
         return pair, weights
 
-    def forward(self, wt, var, go, wt_window=None, var_window=None, wt_mask=None, var_mask=None,
-                aux=None, go_dag_idx=None, go_pubmed_idx=None):
+    def forward(self, wt, var, go, wt_window=None, var_window=None, wt_mask=None, var_mask=None, aux=None):
         if go.ndim != 2 or go.shape[1] != self.spec["go_dim"]:
             raise ValueError("Invalid GO input shape")
         kit = getattr(self, "addon_kit", None)
-        if kit is not None:
-            go = kit.enrich_go(go, go_dag_idx=go_dag_idx, go_pubmed_idx=go_pubmed_idx)
         batch = len(go)
         w_tokens, v_tokens = [], []
         for i, scale in enumerate(self.scales):
@@ -133,7 +130,6 @@ class PairedGODecoder(nn.Module):
         hw, aw = self.shared_reader(query, torch.stack(w_tokens, 1), available)
         hv, av = self.shared_reader(query, torch.stack(v_tokens, 1), available)
         attention, side_scores = {"wt": aw, "var": av}, None
-        effective_head = self.head_kind
         if self.pair_mode == "joint":
             if self.window_mode in ("pair_mean", "esim"):
                 pair, attention["pair"] = self.compare_window(wt_window, var_window, wt_mask, var_mask, query)
@@ -142,12 +138,8 @@ class PairedGODecoder(nn.Module):
                 fused = torch.cat([hw, hv, query], dim=-1)
             h = self.fusion(fused)
             if kit is not None:
-                h = kit.apply_aux(h, aux, go=go)
-                h = kit.apply_window(h, wt_window, var_window, wt_mask, var_mask, go)
+                h = kit.apply_aux(h, aux)
             logits = torch.cat([self.lof_head(h), self.gof_head(h)], -1) if self.head_kind == "parallel" else self.class_head(h)
-            if kit is not None and kit.head_addon is not None:
-                logits = kit.apply_head(h, logits)
-                effective_head = "multiclass"
         else:
             sw = self.side_scorer(torch.cat([hw, query], -1))
             sv = self.side_scorer(torch.cat([hv, query], -1))
@@ -159,7 +151,7 @@ class PairedGODecoder(nn.Module):
                 d = delta.squeeze(1)
                 neutral = self.neutral_bias - F.softplus(self.raw_neutral_slope) * d.abs()
                 logits = torch.stack([-d, d, neutral], 1)
-        if effective_head == "parallel":
+        if self.head_kind == "parallel":
             probabilities = logits.sigmoid()
             scores = torch.cat([probabilities, 1 - probabilities.max(1, keepdim=True).values], 1)
             prediction = torch.where(probabilities.max(1).values >= .5, probabilities.argmax(1), 2)
@@ -177,7 +169,7 @@ def classification_loss(output, labels, head, reduction="mean"):
     return loss.mean() if reduction == "mean" else loss
 
 
-def load_decoder(path, device="cpu", anc2vec_table=None):
+def load_decoder(path, device="cpu"):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint.get("format") != "contvar_mf_window7_v1" or checkpoint.get("labels") != list(LABELS):
         raise ValueError("Not an MF/window-7 checkpoint")
@@ -189,9 +181,6 @@ def load_decoder(path, device="cpu", anc2vec_table=None):
             model.addon_kit = contvar_addons.AddonKit(
                 cfg,
                 hidden_dim=checkpoint["model_spec"]["width"],
-                go_dim=checkpoint["model_spec"]["go_dim"],
-                input_dim=checkpoint["model_spec"]["input_dim"],
-                anc2vec_lookup=contvar_addons.extract_anc2vec_lookup(anc2vec_table),
             )
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval(), checkpoint

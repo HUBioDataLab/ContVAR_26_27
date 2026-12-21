@@ -1,4 +1,4 @@
-"""Combine completed V5 CPU runs while leaving each input run directory read-only."""
+"""Combine completed V5 runs (32-run joint-only or historical 48-run) across 3 seeds read-only."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +24,7 @@ REFERENCE_PROVENANCE = (
     "prepared_manifest_sha256", "source_feature_sha256", "source_cohorts", "ontology",
     "offline_runner_sha256", "torch_version", "numpy_version", "gpu",
 )
+# Default current V5 matrix (32 joint-only conditions per seed)
 V5_CONDITIONS = run_conditions(("mean", "distance"))
 
 
@@ -31,22 +32,25 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def read_run(path, seed):
+def read_run(path, seed, expected_conditions=None):
     summary = read_json(path / "summary.json")
     plan = read_json(path / "plan.json")
     lock = read_json(path / "selection_before_test.json")
     qa = read_json(path / "final_qa.json")
-    if (summary["plan"] != plan or plan["settings"]["seed"] != seed or plan["device"] != "cpu"
-            or plan["format"] != "contvar_mf_window7_v5_suite" or plan["conditions"] != V5_CONDITIONS
+    plan_conditions = plan.get("conditions") or []
+    expected_n = len(plan_conditions)
+    if (summary["plan"] != plan or plan["settings"]["seed"] != seed
+            or plan["format"] != "contvar_mf_window7_v5_suite" or expected_n == 0
+            or (expected_conditions is not None and plan_conditions != expected_conditions)
             or summary.get("seed", seed) != seed or lock.get("seed", seed) != seed
-            or qa.get("seed", seed) != seed or qa["passed"] is not True or qa["checked_models"] != 48
+            or qa.get("seed", seed) != seed or qa["passed"] is not True or qa["checked_models"] != expected_n
             or any(item["test_used_for_selection"] for item in (summary, plan, lock))):
-        raise ValueError(f"Expected a completed and verified V5 CPU suite for seed {seed}: {path}")
-    names = {condition["name"] for condition in plan["conditions"]}
+        raise ValueError(f"Expected a completed and verified V5 suite for seed {seed}: {path}")
+    names = {condition["name"] for condition in plan_conditions}
     if set(summary["models"]) != names or set(lock["checkpoints"]) != names:
         raise ValueError(f"Incomplete model or selection records: {path}")
     expected_selected = {}
-    for condition in plan["conditions"]:
+    for condition in plan_conditions:
         name = condition["name"]
         result = summary["models"][name]
         locked = lock["checkpoints"][name]
@@ -71,6 +75,12 @@ def verify_comparability(runs, baselines):
         plan = runs[seed]["plan"]
         if dict(plan["settings"], seed=42) != reference["settings"]:
             raise ValueError(f"Seed {seed} changed a training setting")
+        if plan["conditions"] != reference["conditions"]:
+            raise ValueError(f"Seed {seed} changed the condition matrix")
+        if plan["device"] != reference["device"]:
+            raise ValueError(f"Seed {seed} changed device ({plan['device']} vs {reference['device']})")
+        if plan.get("addons") != reference.get("addons"):
+            raise ValueError(f"Seed {seed} changed addon configuration")
         if any(plan["provenance"][key] != reference["provenance"][key] for key in REFERENCE_PROVENANCE):
             raise ValueError(f"Seed {seed} changed data or runtime provenance")
         new_code = plan["provenance"]["source_code_sha256"]
@@ -120,12 +130,20 @@ def aggregate_group(records, metadata, metric_keys):
     return row
 
 
-def seed_rows(runs):
+def _plan_conditions(runs):
+    plan = runs[42].get("plan")
+    if plan and plan.get("conditions"):
+        return plan["conditions"]
+    return V5_CONDITIONS
+
+
+def seed_rows(runs, conditions=None):
+    conds = conditions if conditions is not None else _plan_conditions(runs)
     rows = []
     for seed in SEEDS:
         summary = runs[seed]
         selected = set(summary["best_by_validation"].values())
-        for condition in V5_CONDITIONS:
+        for condition in conds:
             name = condition["name"]
             result = summary["models"][name]
             rows.append(dict(seed=seed, condition=name, **{k: condition[k] for k in FACTORS},
@@ -134,12 +152,13 @@ def seed_rows(runs):
     return rows
 
 
-def paired_rows(all_rows):
+def paired_rows(all_rows, conditions=None):
+    conds = conditions if conditions is not None else V5_CONDITIONS
     lookup = {(r["seed"], *(r[k] for k in FACTORS)): r for r in all_rows}
     per_seed, aggregates = [], []
     metrics = ("validation_macro_f1", "test_macro_f1", "test_mcc")
     for name, factor, left, right in COMPARISONS:
-        for condition in V5_CONDITIONS:
+        for condition in conds:
             if condition[factor] != left:
                 continue
             left_key = tuple(condition[k] for k in FACTORS)
@@ -169,10 +188,15 @@ def paired_rows(all_rows):
 
 def comparison_overview(per_seed):
     rows = []
+    present = {r["comparison"] for r in per_seed}
     for name, _, left, right in COMPARISONS:
+        if name not in present:
+            continue
         for family in ("easy", "hard"):
             groups = [[r for r in per_seed if r["comparison"] == name and r["seed"] == seed
                        and r["family"] == family] for seed in SEEDS]
+            if not groups[0]:
+                continue
             rows.append(dict(comparison=name, family=family, left=left, right=right,
                              matches_per_seed=len(groups[0]),
                              **{f"{metric}_delta_{stat}": value
@@ -183,22 +207,26 @@ def comparison_overview(per_seed):
 
 
 def aggregate(runs):
-    rows = seed_rows(runs)
+    conds = _plan_conditions(runs)
+    rows = seed_rows(runs, conds)
     selected = [r for r in rows if r["selected_by_validation"]]
-    metric_keys = tuple(score_fields(runs[42]["models"][V5_CONDITIONS[0]["name"]]))
+    metric_keys = tuple(score_fields(runs[42]["models"][conds[0]["name"]]))
     fixed_summary = []
-    for condition in V5_CONDITIONS:
+    for condition in conds:
         name = condition["name"]
         fixed_summary.append(aggregate_group(
             [r for r in rows if r["condition"] == name],
             dict(condition=name, **{k: condition[k] for k in FACTORS}), metric_keys))
     selected_summary = []
-    for encoder in ("mean", "distance"):
-        for family in ("easy", "hard"):
-            selected_summary.append(aggregate_group(
-                [r for r in selected if r["cohort"] == encoder and r["family"] == family],
-                dict(cohort=encoder, family=family), metric_keys))
-    paired, pairs = paired_rows(rows)
+    encoders = tuple(dict.fromkeys(c["cohort"] for c in conds))
+    families = tuple(dict.fromkeys(c["family"] for c in conds))
+    for encoder in encoders:
+        for family in families:
+            subset = [r for r in selected if r["cohort"] == encoder and r["family"] == family]
+            if subset:
+                selected_summary.append(aggregate_group(
+                    subset, dict(cohort=encoder, family=family), metric_keys))
+    paired, pairs = paired_rows(rows, conds)
     return dict(conditions_by_seed=rows, condition_summary=fixed_summary, selection_by_seed=selected,
                 selection_summary=selected_summary, paired_differences_by_seed=paired,
                 paired_differences_summary=pairs, comparison_overview=comparison_overview(paired))
@@ -212,11 +240,13 @@ def write_csv(path, rows):
 
 
 def report_text(tables):
+    n_conds = len(tables["condition_summary"])
+    total_runs = n_conds * len(SEEDS)
     lines = [
         "# V5 decoder deneyleri üç seed sonuçları", "",
-        "Seed 42, 43 ve 44 için aynı V5 MF verisi, dondurulmuş Mean ve Distance encoder çıktıları, "
-        "96 yeni eğitim ve CPU üzerinde koşul başına aynı ayarlar kullanıldı. Seed 42 daha önceki "
-        "doğrulanmış çalışmadan alındı. Her seed kendi 48 validation seçimini testten önce kilitledi.", "",
+        f"Seed 42, 43 ve 44 için aynı V5 MF verisi, dondurulmuş encoder çıktıları ve seed başına {n_conds} koşul "
+        f"(toplam {total_runs} koşu) aynı ayarlarla değerlendirildi. Her seed kendi {n_conds} validation seçimini "
+        "testten önce kilitledi.", "",
         "SS, üç seed üzerinden örneklem standart sapmasıdır (n−1). Eşleştirilmiş farkların işareti "
         "sağdaki seçeneğin skoru eksi soldaki seçeneğin skorudur.", "",
         "## Validation ile her seed için seçilen decoder'lar", "",
@@ -256,14 +286,6 @@ def report_text(tables):
                      f"{row['test_macro_f1_delta_mean']:+.4f} ± {row['test_macro_f1_delta_sd']:.4f} | "
                      f"{row['test_mcc_delta_mean']:+.4f} ± {row['test_mcc_delta_sd']:.4f} |")
     lines += [
-        "", "## Baseline ve deneysel sınırlılıklar", "",
-        "- Üç seed'in genel çoğunluk, GO çoğunluk ve protein–GO çoğunluk baseline dosyaları içerik olarak birebir aynı.",
-        "- Danışmanın hazırladığı V5 split'leri korundu. Denetim, her iki encoder'da Easy testte 5 ve Hard testte "
-        "9 satırın sayısal girdisinin train'de de bulunduğunu gösterdi. Validation da hesaba katılınca Hard "
-        "testte 10 benzersiz satır etkilendi. Seed 42'nin bu test satırları dışarıda tutularak yapılan "
-        "duyarlılık hesabında Macro-F1 değişiminin mutlak değeri 0,001'in altında kaldı.",
-        "- Arşiv Phase 0 ve Phase 1 listelerinde potansiyel protein maruziyeti var. Listeler iki V5 encoder "
-        "checkpoint'inin gerçek eğitim üyeliğine kesin olarak bağlanamadı.",
         "", "## Ayrıntılı tablolar", "",
         "- [Koşul ve seed bazında metrikler, alt kümeler ve epoch](conditions_by_seed.csv)",
         "- [Sabit koşul ortalamaları, SS, min, max ve sınıf metrikleri](condition_summary.csv)",
@@ -272,8 +294,7 @@ def report_text(tables):
         "- [Seed bazında eşleştirilmiş farklar](paired_differences_by_seed.csv)",
         "- [Her sabit eşleşmenin üç seed özeti](paired_differences_summary.csv)",
         "- [Karşılaştırma özeti](comparison_overview.csv)",
-        "- [Baseline eşitliği](baselines_equal.json)",
-        "- [Seed 42 denetim raporu](../v5_seed42_audit/DENETIM_V5_SEED42.md)", "",
+        "- [Baseline eşitliği](baselines_equal.json)", "",
     ]
     return "\n".join(lines)
 
@@ -290,17 +311,23 @@ def main():
     if any(out == path or path in out.parents for path in roots.values()):
         parser.error("--out must be separate from the input run directories")
     runs, baselines = {}, {}
+    expected_conds = None
     for seed, path in roots.items():
-        runs[seed], baselines[seed] = read_run(path, seed)
+        runs[seed], baselines[seed] = read_run(path, seed, expected_conditions=expected_conds)
+        if expected_conds is None:
+            expected_conds = runs[seed]["plan"]["conditions"]
     verify_comparability(runs, baselines)
     tables = aggregate(runs)
+    n_per_seed = len(expected_conds)
     out.mkdir(parents=True, exist_ok=True)
     for name, rows in tables.items():
-        write_csv(out / f"{name}.csv", rows)
+        if rows:
+            write_csv(out / f"{name}.csv", rows)
     write_json(out / "baselines_equal.json", dict(seeds=list(SEEDS), exact_equality=True,
                                                  baselines=baselines[42]))
     write_json(out / "three_seed_results.json", dict(
-        seeds=list(SEEDS), new_runs=96, sample_standard_deviation=True, baseline_exact_equality=True,
+        seeds=list(SEEDS), conditions_per_seed=n_per_seed, total_runs=n_per_seed * len(SEEDS),
+        sample_standard_deviation=True, baseline_exact_equality=True,
         input_run_roots={seed: str(path) for seed, path in roots.items()},
         input_summary_sha256={seed: sha256_file(path / "summary.json") for seed, path in roots.items()},
         validation_selection_only=True, **tables))

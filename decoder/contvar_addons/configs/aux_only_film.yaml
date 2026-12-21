@@ -1,0 +1,28 @@
+# ==============================================================================
+# ContVAR Auxiliary Config — Preset: aux_only_film.yaml
+# ==============================================================================
+# Grup #1 aa_chemistry (12 özelliğin tamamı) + Aux-FiLM.
+# Veri bölümü, seed, decoder, pencere, başlık, loss ve değerlendirme baseline ile %100 aynıdır.
+# ==============================================================================
+
+preset_name: aux_only_film
+
+modules:
+  aux_fusion: film
+  aux_dropout: 0.10
+
+aux_features:
+  aa_chemistry:
+    enabled: on
+    grantham_dist: on
+    blosum62: on
+    delta_charge: on
+    abs_delta_charge: on
+    delta_hydro: on
+    abs_delta_hydro: on
+    delta_volume: on
+    abs_delta_volume: on
+    delta_polarity: on
+    is_pro_gly_change: on
+    is_aromatic_change: on
+    is_cys_change: on

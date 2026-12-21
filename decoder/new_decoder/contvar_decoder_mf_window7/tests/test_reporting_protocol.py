@@ -34,6 +34,6 @@ def test_metrics_are_finite_when_an_evaluation_class_is_absent():
 def test_report_refuses_missing_new_summary(tmp_path, monkeypatch):
     from contvar_mf import report
     monkeypatch.setattr("sys.argv", ["report", "--results", str(tmp_path / "missing"), "--out", str(tmp_path / "report")])
-    with pytest.raises(RuntimeError, match="NEW 48-run summary missing"):
+    with pytest.raises(RuntimeError, match="NEW summary missing"):
         report.main()
     assert not (tmp_path / "report").exists()

@@ -30,8 +30,9 @@ def test_v5_cli_pins_cpu_plan_in_distinct_output(tmp_path, monkeypatch, seed):
         assert plan["device"] == "cpu"
         assert plan["settings"] == {**suite.SETTINGS, "seed": seed}
         assert suite.SETTINGS["seed"] == 42
-        assert len(plan["conditions"]) == len({c["name"] for c in plan["conditions"]}) == 48
-        assert all(sum(c["cohort"] == e and c["family"] == f for c in plan["conditions"]) == 12
+        assert len(plan["conditions"]) == len({c["name"] for c in plan["conditions"]}) == 32
+        assert all(c["pair_mode"] == "joint" for c in plan["conditions"])
+        assert all(sum(c["cohort"] == e and c["family"] == f for c in plan["conditions"]) == 8
                    for e in cohorts for f in ("easy", "hard"))
     observed = []
     def capture(*args):

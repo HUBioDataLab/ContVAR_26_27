@@ -1,4 +1,4 @@
-"""Export only NEW 48-run results: tables, plots, diagrams, HTML and PDF."""
+"""Export NEW suite results (dynamic condition count from plan): tables, plots, diagrams, HTML and PDF."""
 import argparse
 import html
 import json
@@ -87,11 +87,31 @@ def diagram(mode, diff=False):
 
 
 def report_v5(results, output, summary, manifest):
+    conditions = summary.get("plan", {}).get("conditions") or []
+    n_runs = len(conditions) if conditions else len(summary["models"])
+    pair_modes = sorted({c["pair_mode"] for c in conditions}) if conditions else ["joint"]
+    heads = sorted({c["head"] for c in conditions}) if conditions else ["parallel", "multiclass"]
+    per_group = len({(c["window_mode"], c["head"], c["pair_mode"]) for c in conditions}) if conditions else n_runs // 4
+    addons_plan = summary.get("plan", {}).get("addons")
     rows = [
         "# ContVAR V5 MF sonuçları",
         "",
-        "Her encoder aynı easy ve hard split'lerinde 12 decoder koşuluyla değerlendirildi.",
+        f"Her encoder aynı easy ve hard split'lerinde {per_group} decoder koşuluyla değerlendirildi "
+        f"(toplam {n_runs} koşu; pair_modes={', '.join(pair_modes)}; heads={', '.join(heads)}).",
         f"Checkpoint'ler validation Macro-F1 ile seçildi. Kullanılan seed {summary['plan']['settings']['seed']}.",
+    ]
+    if addons_plan:
+        preset_lbl = (
+            addons_plan.get("preset_name")
+            or addons_plan.get("config", {}).get("preset_name")
+            or addons_plan.get("profile", "custom")
+        )
+        rows.append(
+            f"Aktif addons profili: `{preset_lbl}` "
+            f"(fingerprint `{addons_plan.get('fingerprint', '?')}`, "
+            f"aux_features={len(addons_plan.get('active_aux_features', []))})."
+        )
+    rows += [
         "",
         "## Veri kapsamı",
         "",
@@ -142,10 +162,14 @@ def main():
     a=p.parse_args()
     source=a.results/"summary.json"
     if not source.exists():
-        raise RuntimeError("NEW 48-run summary missing: no placeholder results will be generated")
+        raise RuntimeError("NEW summary missing: no placeholder results will be generated")
     summary=json.loads(source.read_text(encoding="utf-8"))
-    if summary["distinct_training_runs"]!=48 or len(summary["models"])!=48 or summary["historical_results_used"]:
-        raise ValueError("Expected exactly 48 NEW completed runs")
+    plan_conditions = summary.get("plan", {}).get("conditions")
+    if plan_conditions is None:
+        plan_conditions = run_conditions()
+    expected_runs = len(plan_conditions)
+    if summary["distinct_training_runs"]!=expected_runs or len(summary["models"])!=expected_runs or summary["historical_results_used"]:
+        raise ValueError(f"Expected exactly {expected_runs} NEW completed runs")
     data=json.loads(Path(summary["preparation_manifest"]).read_text(encoding="utf-8"))
     if data["format"] == V5_FORMAT:
         report_v5(a.results, a.out, summary, data)
@@ -154,8 +178,14 @@ def main():
     a.out.mkdir(parents=True,exist_ok=True)
     figures=a.out/"figures";figures.mkdir(exist_ok=True)
     plt.rcParams.update({"font.family":"DejaVu Sans","font.size":10})
+    cohorts = list(dict.fromkeys(c["cohort"] for c in plan_conditions))
+    families = list(dict.fromkeys(c["family"] for c in plan_conditions))
+    pair_modes = list(dict.fromkeys(c["pair_mode"] for c in plan_conditions))
+    heads = list(dict.fromkeys(c["head"] for c in plan_conditions))
+    per_group = len({(c["window_mode"], c["head"], c["pair_mode"]) for c in plan_conditions})
+    has_sd = "score_difference" in pair_modes
     rows=[]
-    for c in run_conditions():
+    for c in plan_conditions:
         r=summary["models"][c["name"]]
         row={**c,"seed":summary["plan"]["settings"]["seed"],
              "window_size":0 if c["window_mode"]=="none" else 7,
@@ -177,22 +207,25 @@ def main():
     scope.to_csv(a.out/"ortak_test_kapsam_farklari.csv",index=False)
     lookup={(r["cohort"],r["family"],r["window_mode"],r["head"],r["pair_mode"]):r for r in rows}
     comparisons=[]
-    for cohort in ["old","full"]:
-        for family in ["easy","hard"]:
-            for head,pair in [("parallel","score_difference"),("multiclass","score_difference"),("parallel","joint"),("multiclass","joint")]:
-                pairs=[("none","mean")]+([("mean","pair_mean"),("pair_mean","esim")] if pair=="joint" else [])
-                for before,after in pairs:
-                    x,y=lookup[(cohort,family,before,head,pair)],lookup[(cohort,family,after,head,pair)]
-                    comparison=dict(cohort=cohort,family=family,head=head,pair_mode=pair,before=before,after=after,
-                        before_test_macro_f1=x["test_macro_f1"],after_test_macro_f1=y["test_macro_f1"],
-                        delta_test_macro_f1=y["test_macro_f1"]-x["test_macro_f1"],
-                        delta_common_macro_f1=y["common_macro_f1"]-x["common_macro_f1"],
-                        delta_test_mcc=y["test_mcc"]-x["test_mcc"])
-                    for label in LABELS:
-                        for domain in ["test","common"]:
-                            metric=f"{domain}_{label.lower()}_f1"
-                            comparison[f"delta_{metric}"]=y[metric]-x[metric]
-                    comparisons.append(comparison)
+    for cohort in cohorts:
+        for family in families:
+            for head in heads:
+                for pair in pair_modes:
+                    pairs=[("none","mean")]+([("mean","pair_mean"),("pair_mean","esim")] if pair=="joint" else [])
+                    for before,after in pairs:
+                        if (cohort,family,before,head,pair) not in lookup or (cohort,family,after,head,pair) not in lookup:
+                            continue
+                        x,y=lookup[(cohort,family,before,head,pair)],lookup[(cohort,family,after,head,pair)]
+                        comparison=dict(cohort=cohort,family=family,head=head,pair_mode=pair,before=before,after=after,
+                            before_test_macro_f1=x["test_macro_f1"],after_test_macro_f1=y["test_macro_f1"],
+                            delta_test_macro_f1=y["test_macro_f1"]-x["test_macro_f1"],
+                            delta_common_macro_f1=y["common_macro_f1"]-x["common_macro_f1"],
+                            delta_test_mcc=y["test_mcc"]-x["test_mcc"])
+                        for label in LABELS:
+                            for domain in ["test","common"]:
+                                metric=f"{domain}_{label.lower()}_f1"
+                                comparison[f"delta_{metric}"]=y[metric]-x[metric]
+                        comparisons.append(comparison)
     window=pd.DataFrame(comparisons);window.to_csv(a.out/"window_karsilastirmalari.csv",index=False)
     audit=[];filter_audit=[]
     for key,r in data["tables"].items():
@@ -253,9 +286,9 @@ def main():
             f"Ortak hard testte yalnız {data['common_test']['hard']['labels']['GOF']} GOF kaydı vardır; GOF skorundaki küçük örneklem duyarlılığı dikkate alınmalıdır.",
             "Kaynak etiket çelişkileri ve tekrarlar korunmuştur. Teknik elemeler veri manifestinde kaydedilmiştir. Eski eğitimlerin sayısal sonuçları kullanılmamıştır."]
     saved=[]
-    with PdfPages(a.out/"ContVAR_MF_Window7_Rapor.pdf",metadata={"Title":"ContVAR MF Window7 - 48 new experiments","Author":"ContVAR"}) as pdf:
+    with PdfPages(a.out/"ContVAR_MF_Window7_Rapor.pdf",metadata={"Title":f"ContVAR MF Window7 - {expected_runs} new experiments","Author":"ContVAR"}) as pdf:
         def save(fig,name):
-            fig.text(.99,-.012,f"ContVAR | MF / window-7 / seed 42 | {len(saved)+1}",
+            fig.text(.99,-.012,f"ContVAR | MF / window-7 / seed {summary['plan']['settings']['seed']} | {len(saved)+1}",
                      ha="right",va="top",fontsize=7,color="#526178")
             fig.savefig(figures/f"{name}.png",dpi=160,bbox_inches="tight")
             fig.savefig(figures/f"{name}.svg",bbox_inches="tight")
@@ -272,12 +305,14 @@ def main():
             if note:fig.text(.07,.07,note,fontsize=10,va="bottom")
             fig.tight_layout();save(fig,name)
         fig=plt.figure(figsize=(11.7,8.3))
-        fig.text(.06,.94,"ContVAR — MF / window-7 / seed 42",fontsize=20,fontweight="bold")
-        paragraphs=[f"48 yeni egitim. Toplam egitim suresi: {summary['total_training_seconds']/60:.1f} dakika.",
-            "Yalnız is_combinatorial=False ve molecular_function; augmentation yalnız train. Encoder/Anc2Vec sabit, decoder sıfırdan. Reverse cezası yok.",
+        fig.text(.06,.94,f"ContVAR — MF / window-7 / seed {summary['plan']['settings']['seed']}",fontsize=20,fontweight="bold")
+        n_heads = len(heads)
+        n_modes_nm = n_heads * len(pair_modes)
+        paragraphs=[f"{expected_runs} yeni egitim. Toplam egitim suresi: {summary['total_training_seconds']/60:.1f} dakika.",
+            "Yalnız is_combinatorial=False ve molecular_function; augmentation yalnız train. Encoder/Anc2Vec sabit, decoder sıfırdan.",
             "Checkpointler validation Macro-F1 ile seçildi. Native ve ortak testler bütün eğitimlerden sonra hesaplandı.",
             f"GO ontology: {data['ontology']['version']}.",
-            "2 kapsam x 2 split x 12 model = 48. Her grupta penceresiz 4, mean-7 4, B mean-7 2, B ESIM-7 2 model var.",
+            f"{len(cohorts)} kapsam x {len(families)} split x {per_group} model = {expected_runs}. Her grupta penceresiz {n_modes_nm}, mean-7 {n_modes_nm}, B mean-7 {n_heads}, B ESIM-7 {n_heads} model var.",
             "Window: mutasyon dahil toplam 7 amino asit (yaricap 3). Ham 33 konumun 13:20 dilimi; padding maskeleri korunur.",
             "Native test: her kapsamin kendi testi. Ortak test: iki testin ayni kayit/etiket/tekrar kesişimi; her iki train/val'den ayridir."]
         y=.86
@@ -286,14 +321,16 @@ def main():
             fig.text(.06,y,"\n".join(lines),fontsize=11,va="top");y-=.03*len(lines)+.025
         save(fig,"00_protokol")
         settings=summary["plan"]["settings"]
+        head_tag = "/".join("P" if h == "parallel" else "M" for h in heads)
+        pm_tag = "/".join("SD" if pm == "score_difference" else "J" for pm in pair_modes)
         model_protocol=pd.DataFrame([
-            ["Penceresiz","Global + mutasyon noktasi","Yok","P/M x J/SD",4],
-            ["Mean-7","Global + nokta + ayri window mean","Yok","P/M x J/SD",4],
-            ["B mean-7","Global + mutasyon noktasi","Window mean -> 1 karsilastirma tokeni","P/M x J",2],
-            ["B ESIM-7","Global + mutasyon noktasi","Hizali 7 karsilastirma tokeni","P/M x J",2],
+            ["Penceresiz","Global + mutasyon noktasi","Yok",f"{head_tag} x {pm_tag}",n_modes_nm],
+            ["Mean-7","Global + nokta + ayri window mean","Yok",f"{head_tag} x {pm_tag}",n_modes_nm],
+            ["B mean-7","Global + mutasyon noktasi","Window mean -> 1 karsilastirma tokeni",f"{head_tag} x J",n_heads],
+            ["B ESIM-7","Global + mutasyon noktasi","Hizali 7 karsilastirma tokeni",f"{head_tag} x J",n_heads],
         ],columns=["Kosul","WT/VAR yollari","GO ile okunan ortak kol","Cikti/karar","Adet"])
-        table_page("Her kapsam / split icin 12 model",model_protocol,"deney_matrisi",
-                   "P: parallel, M: multiclass; J: joint, SD: score difference. B kosullari joint-only; reverse ceza yok.")
+        table_page(f"Her kapsam / split icin {per_group} model",model_protocol,"deney_matrisi",
+                   "P: parallel, M: multiclass; J: joint, SD: score difference. B kosullari joint-only.")
         fig=plt.figure(figsize=(11.7,8.3))
         fig.text(.06,.94,"Egitim ve referans protokolu",fontsize=19,fontweight="bold")
         details=[
@@ -336,10 +373,11 @@ def main():
                     "Ortak F1":part.common_macro_f1.round(4).to_numpy(),"Test MCC":part.test_mcc.round(4).to_numpy(),
                     "LOF F1":part.test_lof_f1.round(4).to_numpy(),"GOF F1":part.test_gof_f1.round(4).to_numpy(),
                     "NEUTRAL F1":part.test_neutral_f1.round(4).to_numpy()})
-                table_page(f"{CN[cohort]} / {family} — 12 yeni koşul",table,f"tablo_{cohort}_{family}",
+                table_page(f"{CN[cohort]} / {family} — {per_group} yeni koşul",table,f"tablo_{cohort}_{family}",
                            "P: parallel, M: multiclass; SD: skor farkı, J: joint. Val/test/ortak F1 sütunları Macro-F1'dir.")
         for mode in WINDOWS:save(diagram(mode),f"mimari_{mode}")
-        save(diagram("mean",True),"mimari_score_difference")
+        if has_sd:
+            save(diagram("mean",True),"mimari_score_difference")
         fig,axes=plt.subplots(2,2,figsize=(16,10),sharey=True)
         for ax,(c,f) in zip(axes.flat,[(c,f) for c in ["old","full"] for f in ["easy","hard"]]):
             part=frame.loc[(frame.cohort==c)&(frame.family==f)].sort_values("number")
@@ -352,13 +390,13 @@ def main():
         fig.tight_layout();save(fig,"01_tum_modeller")
         fig,axes=plt.subplots(2,2,figsize=(13,9),sharey=True)
         for ax,(c,f) in zip(axes.flat,[(c,f) for c in ["old","full"] for f in ["easy","hard"]]):
-            for head,color in [("parallel","#4e79a7"),("multiclass","#d78d43")]:
+            for head,color in [(h, "#4e79a7" if h == "parallel" else "#d78d43") for h in heads]:
                 vals=[lookup[(c,f,w,head,"joint")]["test_macro_f1"] for w in WINDOWS]
                 ax.plot(range(4),vals,"o-",label=head,color=color)
                 for x,v in enumerate(vals):
                     other_head="multiclass" if head=="parallel" else "parallel"
-                    other=lookup[(c,f,WINDOWS[x],other_head,"joint")]["test_macro_f1"]
-                    above=v>other or (v==other and head=="parallel")
+                    other_rec=lookup.get((c,f,WINDOWS[x],other_head,"joint"))
+                    above=True if other_rec is None else (v>other_rec["test_macro_f1"] or (v==other_rec["test_macro_f1"] and head=="parallel"))
                     ax.annotate(f"{v:.3f}",(x,v),xytext=(0,8 if above else -13),
                                 textcoords="offset points",ha="center",fontsize=8)
             ax.set_xticks(range(4),[WN[w] for w in WINDOWS],rotation=15)
@@ -367,8 +405,9 @@ def main():
             ax.set(title=f"{CN[c]} / {f}",ylabel="Test Macro-F1",ylim=(0,1));ax.legend()
         fig.tight_layout();save(fig,"02_window_joint")
         for cohort in ["old","full"]:
-            fig,axes=plt.subplots(2,2,figsize=(14,10),sharey=True)
-            for ax,(family,head) in zip(axes.flat,[(f,h) for f in ["easy","hard"] for h in ["parallel","multiclass"]]):
+            pairs_fh = [(f,h) for f in ["easy","hard"] for h in heads]
+            fig,axes=plt.subplots(2,len(heads),figsize=(7*len(heads),10),sharey=True,squeeze=False)
+            for ax,(family,head) in zip(axes.flat,pairs_fh):
                 for label,color in zip(LABELS,["#4e79a7","#d78d43","#39815c"]):
                     vals=[lookup[(cohort,family,w,head,"joint")][f"test_{label.lower()}_f1"] for w in WINDOWS]
                     ax.plot(range(4),vals,"o-",color=color,label=label)
@@ -450,8 +489,9 @@ def main():
         lines=["| "+" | ".join(map(str,table.columns))+" |", "| "+" | ".join(["---"]*len(table.columns))+" |"]
         lines.extend("| "+" | ".join(map(str,row))+" |" for row in table.itertuples(index=False,name=None))
         return "\n".join(lines)
-    md=["# Yeni ContVAR MF / window-7 sonuçları","","Yalnızca yeni 48 eğitim; seed 42. Eski sonuçlar kullanılmadı.",""]+["- "+n for n in notes]+["","## Dosyalar","",
-       "- tum_deneyler.csv: 48 koşulun tüm metrikleri","- window_karsilastirmalari.csv",
+    seed_val = summary["plan"]["settings"]["seed"]
+    md=["# Yeni ContVAR MF / window-7 sonuçları","",f"Yalnızca yeni {expected_runs} eğitim; seed {seed_val}. Eski sonuçlar kullanılmadı.",""]+["- "+n for n in notes]+["","## Dosyalar","",
+       f"- tum_deneyler.csv: {expected_runs} koşulun tüm metrikleri","- window_karsilastirmalari.csv",
        "- ortak_test_kapsam_farklari.csv","- veri_ozeti.csv / filtre_dokumu.csv / baselines.csv","- validation_secimleri.csv: test ile seçilmeyen 4 model ve referans farkları",
        "- ContVAR_MF_Window7_Rapor.pdf ve figures/ PNG/SVG çizimleri","",
        "## Validation ile seçilen modeller ve referans","",markdown_table(chosen_view),"",
@@ -461,7 +501,7 @@ def main():
        "## Yeni hesaplanan referanslar","",markdown_table(bf.round(4)),"",
        "Referansların tamamı yalnız train etiketlerinden hesaplanmış sayım yöntemleridir. Ek neural eğitim yapılmadı."]
     (a.out/"SONUCLAR.md").write_text("\n".join(md),encoding="utf-8")
-    body="<h1>ContVAR — Yeni MF / window-7 sonuçları</h1><p>Yalnızca yeni 48 eğitim. Seed 42.</p><ul>"
+    body=f"<h1>ContVAR — Yeni MF / window-7 sonuçları</h1><p>Yalnızca yeni {expected_runs} eğitim. Seed {seed_val}.</p><ul>"
     body+="".join("<li>"+html.escape(n)+"</li>" for n in notes)+"</ul>"
     body+="<h2>Validation ile seçilen modeller ve referans</h2><div class='tablewrap'>"+chosen_view.to_html(index=False)+"</div>"
     body+="<h2>Veri</h2><div class='tablewrap'>"+audit.to_html(index=False)+"</div>"
@@ -469,7 +509,7 @@ def main():
     body+="<h2>Bütün koşullar</h2><div class='tablewrap'>"+frame[show].round(4).to_html(index=False)+"</div>"
     (a.out/"SONUCLAR.html").write_text('<!doctype html><html lang="tr"><meta charset="utf-8"><title>ContVAR MF Window7</title><style>body{font:16px system-ui;max-width:1250px;margin:40px auto;padding:0 20px}table{border-collapse:collapse;font-size:13px}th,td{padding:7px;border:1px solid #ccc}.tablewrap{overflow:auto}img{width:100%}h2{margin-top:40px}</style>'+body+"</html>",encoding="utf-8")
     write_json(a.out/"report_provenance.json",dict(created=utc_now(),summary_sha256=sha256_file(source),
-        report_code_sha256=sha256_file(__file__),historical_results_used=False,training_runs=48,figures=saved))
+        report_code_sha256=sha256_file(__file__),historical_results_used=False,training_runs=expected_runs,figures=saved))
     print(f"REPORT_COMPLETE {a.out.resolve()}")
 
 

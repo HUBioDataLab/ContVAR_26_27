@@ -1,0 +1,28 @@
+# ==============================================================================
+# ContVAR Auxiliary Config — Preset: delta_charge_film.yaml
+# ==============================================================================
+# Yalnızca en tutarlı tekil özellik olan delta_charge (1 özellik) + Aux-FiLM.
+# Veri bölümü, seed, decoder, pencere, başlık, loss ve değerlendirme baseline ile %100 aynıdır.
+# ==============================================================================
+
+preset_name: delta_charge_film
+
+modules:
+  aux_fusion: film
+  aux_dropout: 0.10
+
+aux_features:
+  aa_chemistry:
+    enabled: on
+    grantham_dist: off
+    blosum62: off
+    delta_charge: on
+    abs_delta_charge: off
+    delta_hydro: off
+    abs_delta_hydro: off
+    delta_volume: off
+    abs_delta_volume: off
+    delta_polarity: off
+    is_pro_gly_change: off
+    is_aromatic_change: off
+    is_cys_change: off
